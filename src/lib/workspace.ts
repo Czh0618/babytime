@@ -11,6 +11,8 @@ import type {
   MediaSlotInput,
   HealthCheckRecord,
 } from "../types";
+import { EXIF_HEADER_BYTES, parseExifDate } from "../domain/exif";
+import { captureTime, groupPhotos, photoEntryTitle } from "../domain/photo-import";
 import { MAX_ENTRY_MEDIA } from "../types";
 import { localDateTime } from "../domain/date";
 import { createId } from "../domain/id";
@@ -38,7 +40,7 @@ import {
   shouldRefreshFromPeer,
   WORKSPACE_CHANNEL,
 } from "./peer-refresh";
-import { inspectMedia, mediaKindOf, validateMediaFile, type PreparedMedia } from "./media";
+import { inspectMedia, validateMediaFile, type PreparedMedia } from "./media";
 import { isWorkspace, migrateMediaIds } from "../domain/workspace-schema";
 import { validateProfile } from "../domain/profile";
 import { defaultVaccinePlan } from "../domain/vaccines";
@@ -318,17 +320,17 @@ export function useWorkspace() {
     return action;
   }
 
-  /** P7.1：一次导入里的一个素材，先落原片，再按类型合成候选。 */
+  /** 照片按拍摄日直接入档，视频各自成条。 */
   interface ImportedAsset {
     asset: MediaAsset;
     stored: StoredMedia;
     duration?: number;
   }
-  const MAX_IMPORT_FILES = 20;
+  const MAX_IMPORT_FILES = 60;
 
   async function importFiles(files: File[]) {
     if (storageError.value) throw new Error(storageError.value);
-    if (!files.length) return { count: 0, errors: [] as string[], warnings: [] as string[] };
+    if (!files.length) return { count: 0, days: 0, entryIds: [] as string[], errors: [] as string[], warnings: [] as string[] };
     if (files.length > MAX_IMPORT_FILES)
       throw new Error(`每次最多导入 ${MAX_IMPORT_FILES} 个文件，请分批选择。`);
     importing.value = true;
@@ -336,27 +338,25 @@ export function useWorkspace() {
     const warnings: string[] = [];
     const photos: ImportedAsset[] = [];
     const videos: ImportedAsset[] = [];
-    let skippedPhotos = 0;
+    const entryIds: string[] = [];
+    const days = new Set<string>();
+    const baby = { ...activeProfile.value };
     let count = 0;
     try {
       for (const [index, file] of files.entries()) {
         importProgress.value = `正在保存第 ${index + 1} / ${files.length} 个素材`;
-        // 照片合成一条候选，超过上限的只提示并跳过；视频各自成条。
-        if (mediaKindOf(file) === "image" && photos.length >= MAX_ENTRY_MEDIA) {
-          skippedPhotos++;
-          continue;
-        }
         const id = createId();
         let asset: MediaAsset | undefined;
         try {
           validateMediaFile(file);
           const info = await inspectMedia(file);
-          const date = file.lastModified
-            ? new Date(file.lastModified)
-            : new Date();
+          const exif = info.kind === "image"
+            ? parseExifDate(new Uint8Array(await file.slice(0, EXIF_HEADER_BYTES).arrayBuffer())) : undefined;
+          const date = captureTime(exif, file.lastModified);
           const capturedAt = localDateTime(date);
           asset = {
             id,
+            babyId: baby.id,
             kind: info.kind,
             name: file.name,
             mime: file.type,
@@ -369,7 +369,7 @@ export function useWorkspace() {
           };
           if (info.thumbnail)
             asset.thumbnailUrl = URL.createObjectURL(info.thumbnail);
-          // 原片随候选一起在同一事务里落库（见下方 update 的 mediaFiles），
+          // 原片随记录一起在同一事务里落库（见下方 update 的 mediaFiles），
           // 这里不再单独写一次，避免同一批文件写两遍。
           const item: ImportedAsset = {
             asset,
@@ -384,33 +384,34 @@ export function useWorkspace() {
           );
         }
       }
-      if (skippedPhotos)
-        warnings.push(
-          `一条记录最多 ${MAX_ENTRY_MEDIA} 张照片，已跳过超出的 ${skippedPhotos} 张；可以再导入一次。`,
-        );
-
+      const byAsset = new Map(photos.map(item => [item.asset.id, item]));
       const groups: ImportedAsset[][] = [
-        ...(photos.length ? [photos] : []),
-        ...videos.map((item) => [item]),
+        ...groupPhotos(photos.map(item => item.asset)).map(group => group.map(asset => byAsset.get(asset.id)!)),
+        ...videos.map(item => [item]),
       ];
       for (const group of groups) {
+        const entryId = createId();
         try {
           await update((next) => {
             for (const item of group) next.media.push(item.asset);
-            next.candidates.push({
-              id: createId(),
+            next.entries.push({
+              id: entryId,
+              babyId: baby.id,
+              tag: "日常片刻",
+              milestone: false,
+              favorite: false,
               mediaIds: group.map((item) => item.asset.id),
-              title:
-                group.length > 1 ? `${group.length} 张照片` : "一个想记住的瞬间",
+              title: photoEntryTitle(baby.birthDate, group[0]!.asset.capturedAt),
               note: "",
               capturedAt: group[0]!.asset.capturedAt,
               start: group[0]!.duration ? 0 : undefined,
               end: group[0]!.duration,
-              origin: "upload",
-              status: "pending",
+
             });
           }, group.map((item) => item.stored));
           count++;
+          entryIds.push(entryId);
+          days.add(group[0]!.asset.capturedAt.slice(0, 10));
         } catch (error) {
           releaseUrls(group.map((item) => item.asset));
           errors.push(
@@ -422,7 +423,7 @@ export function useWorkspace() {
       importing.value = false;
       importProgress.value = "";
     }
-    return { count, errors, warnings };
+    return { count, days: days.size, entryIds, errors, warnings };
   }
 
   /** 这个素材是否还被「当前这条以外」的记录或候选引用。 */
@@ -651,6 +652,14 @@ export function useWorkspace() {
       });
     writes = action;
     return action;
+  }
+
+  /** 复用删除/原片清理/墓碑路径，保留本批以外的记录。 */
+  async function undoImport(ids: string[]) {
+    for (const id of ids) {
+      const entry = workspace.value.entries.find(item => item.id === id);
+      if (entry) await deleteEntry(entry, true);
+    }
   }
 
   async function createRecap(draft: RecapDraft): Promise<Recap> {
@@ -942,6 +951,7 @@ export function useWorkspace() {
     stats,
     load,
     importFiles,
+    undoImport,
     saveEntry,
     addQuickEntry,
     saveVoiceEntries,

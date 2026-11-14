@@ -534,6 +534,11 @@ async function suggestCaption(candidate: Candidate, hint: string) {
   }
 }
 
+const lastImport = ref<string[]>([]);
+async function undoImport() {
+  if (await perform(() => model.undoImport(lastImport.value), "已撤销本次导入。")) lastImport.value = [];
+}
+
 async function importFiles(files: File[]) {
   importErrors.value = [];
   importWarnings.value = [];
@@ -542,8 +547,9 @@ async function importFiles(files: File[]) {
     importErrors.value = result.errors;
     importWarnings.value = result.warnings;
     if (result.count) {
-      navigate("inbox");
-      say(`已在本机保存 ${result.count} 个素材，等你来整理。`);
+      lastImport.value = result.entryIds;
+      navigate("time");
+      say(`已收进 ${result.days} 天的记录`);
       void ensurePersistenceRequested();
       if (!result.errors.length) overlay.value = null;
     }
@@ -933,6 +939,7 @@ onBeforeUnmount(() => {
         >
           {{ notice }}
         </div>
+        <p v-if="lastImport.length" class="toast" role="status">已收进本次记录 <button class="link-button" :disabled="busy" @click="undoImport">撤销本次导入</button></p>
         <TimeView
           v-if="tab === 'time'"
           :baby="activeProfile"

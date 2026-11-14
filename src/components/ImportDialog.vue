@@ -38,7 +38,7 @@ function drop(event: DragEvent) {
       </div>
       <h3>照片、视频，都可以</h3>
       <p class="muted">
-        照片最多 9 张合为一条 · 视频各自成条<br />每次最多 20 个文件 · 单个不超过 100 MB · 短视频最长 2 分钟
+        照片按拍摄日期直接收进记录，每条最多 9 张 · 视频各自成条<br />每次最多 60 个文件 · 单个不超过 100 MB · 短视频最长 2 分钟
       </p>
       <button
         class="button button-primary"
@@ -70,7 +70,7 @@ function drop(event: DragEvent) {
     <div class="import-privacy">
       <ShieldCheck :size="18" />
       <p>
-        开启多设备同步后，照片与缩略图会存到你自己的服务器，视频只保存在这台设备；没开启时全部只留在本机。记录时间默认取文件时间，可以在整理时修改；AI
+        开启多设备同步后，照片与缩略图会存到你自己的服务器，视频只保存在这台设备；没开启时全部只留在本机。记录时间优先取拍摄时间，可以在记录里修改；AI
         辅助只接收你写下的文字。
       </p>
     </div>
@@ -83,7 +83,7 @@ function drop(event: DragEvent) {
       <NotebookPen :size="17" />先写下一段时光
     </button>
     <p class="fine-print">
-      AI 起名与文案在「待整理」里按需点击，不会自动分析你的照片和视频。
+      照片直接入档，可撤销或补充详情；不会把照片或缩略图发给 AI。
     </p>
   </ModalDialog>
 </template>
