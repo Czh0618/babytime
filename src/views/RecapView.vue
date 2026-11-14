@@ -271,7 +271,7 @@ function createRecap() {
   <section class="page recap-page" aria-labelledby="recap-heading">
     <div class="page-heading-row">
       <div>
-        <p class="eyebrow">A LITTLE FILM</p>
+        <p class="eyebrow">成长回顾</p>
         <h1 id="recap-heading" class="page-heading">把几天，变成一份回忆</h1>
         <p class="muted page-lede">
           只用已确认的记录，做一份图文回顾。
@@ -357,7 +357,7 @@ function createRecap() {
       <p v-if="draftMeasurements" class="muted">{{ recapMeasurementText(draftMeasurements) }}（以医生为准）</p>
       <div class="builder-topline">
         <div>
-          <p class="eyebrow">MAKE A MEMORY</p>
+          <p class="eyebrow">留一份回忆</p>
           <h2 class="section-heading">新建成长回顾</h2>
         </div>
         <button
@@ -502,7 +502,7 @@ function createRecap() {
     <section v-else class="recap-list" aria-labelledby="saved-recaps-heading">
       <div class="section-heading-row">
         <div>
-          <p class="eyebrow">KEPT MEMORIES</p>
+          <p class="eyebrow">珍藏的回忆</p>
           <h2 id="saved-recaps-heading" class="section-heading">
             已经保存的回顾
           </h2>
@@ -772,9 +772,7 @@ function createRecap() {
 }
 .recap-cover h3 {
   font:
-    400 26px/1.4 Georgia,
-    "Songti SC",
-    serif;
+    800 26px/1.4 var(--font-sans);
   letter-spacing: 0.5px;
 }
 .recap-cover p {

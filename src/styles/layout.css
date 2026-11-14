@@ -26,8 +26,7 @@
 }
 .wordmark {
   font:
-    400 32px/1 Georgia,
-    serif;
+    800 32px/1 var(--font-sans);
   letter-spacing: -1.3px;
   color: var(--ink);
   text-decoration: none;
@@ -104,7 +103,8 @@
   margin-bottom: 8px;
 }
 .sidebar-foot p {
-  font-family: Georgia, "Songti SC", serif;
+  font-family: var(--font-sans);
+  font-weight: 800;
   font-size: 14px;
   line-height: 1.9;
   color: var(--muted);
@@ -172,7 +172,7 @@
   overflow-wrap: anywhere;
 }
 .toast.error {
-  background: #f8eae4;
+  background: var(--danger-bg);
   color: var(--danger);
 }
 .loading-state {

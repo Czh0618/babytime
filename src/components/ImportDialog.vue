@@ -22,7 +22,7 @@ function drop(event: DragEvent) {
 <template>
   <ModalDialog
     title="记录今天的你"
-    subtitle="KEEP A LITTLE TODAY"
+    subtitle="记下今天"
     :busy="busy"
     @close="emit('close')"
   >

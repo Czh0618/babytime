@@ -305,7 +305,7 @@ function toggleSpecial(event: Event) {
   <section class="page health-page" aria-labelledby="health-heading">
     <div class="page-heading-row">
       <div>
-        <p class="eyebrow">HEALTH RECORD</p>
+        <p class="eyebrow">健康记录</p>
         <h1 id="health-heading" class="page-heading">健康档案</h1>
         <p class="muted page-lede">
           接种计划按免疫程序推算，记录只存在本机，随备份一起走。下面每项默认收起，点标题展开。

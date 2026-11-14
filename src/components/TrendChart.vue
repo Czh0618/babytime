@@ -156,7 +156,7 @@ function labelFor(date: string, index: number): string {
   <section class="trend-card" aria-labelledby="trend-heading">
     <div class="trend-heading">
       <div>
-        <p class="eyebrow">GROWTH TREND</p>
+        <p class="eyebrow">照护趋势</p>
         <h2 id="trend-heading" class="section-heading">成长趋势</h2>
       </div>
       <div class="trend-range" role="group" aria-label="时间范围">

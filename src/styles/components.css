@@ -91,9 +91,7 @@
 }
 .modal-heading h2 {
   font:
-    400 26px/1.45 Georgia,
-    "Songti SC",
-    serif;
+    800 26px/1.45 var(--font-sans);
 }
 .modal-heading .icon-button {
   margin: -6px -9px 0 0;
@@ -181,4 +179,41 @@
   .clip-fields.two-fields {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
+}
+
+/* P9：奶黄色贴纸卡片，沿用现有布局与触控行为。 */
+.app-shell :is(.surface, .health-fold, .trend-card, .candidate-card, .voice-entry-card, .first-run-guide, .monthly-draft, .activity-card, .anniversary-card, .handoff-card) {
+  border: 2px solid var(--sticker-border);
+  border-radius: var(--radius);
+  box-shadow: 4px 4px 0 var(--sticker-shadow);
+}
+.app-shell .button-primary {
+  border: 2px solid var(--sticker-border);
+  border-radius: 18px;
+  box-shadow: 3px 3px 0 var(--sticker-shadow);
+  font-weight: 750;
+}
+.app-shell .button-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 90%, var(--ink)); }
+.app-shell :is(h1, h2, h3, .wordmark) { font-weight: 800; }
+.app-shell :is(.timer-clock, .stat strong, .stat-number, .summary-number) { font-family: var(--font-numbers); }
+.app-shell :is(.link-button, .filter-tab) { min-height: 44px; }
+.shortcut-help { overflow-wrap: anywhere; padding: 18px; background: var(--tint); border-radius: var(--radius); margin: 22px 0; }
+.batch-edit-list { display: grid; gap: 12px; }
+@media (prefers-reduced-motion: no-preference) {
+  .app-shell .button-primary { transition: transform .12s ease-out, box-shadow .12s ease-out, background-color .17s; }
+  .app-shell .button-primary:active:not(:disabled) { transform: translate(3px, 3px); box-shadow: none; }
+}
+/* 夜间保持低亮暖色平面，不带贴纸投影与庆祝动效。 */
+.today-features[data-night="true"] {
+  --bg: #1c1916; --surface: #26221e; --ink: #f2ece3; --muted: #b8ac9c;
+  --line: #3d372f; --tint: #322c25; --accent: #d8b38c; --on-accent: #241d16;
+  --sage: #27352a; --sage-ink: #bcd7c0;
+  background: var(--bg); color: var(--ink); padding: 14px; border-radius: 18px;
+}
+.app-shell .today-features[data-night="true"] :is(.surface, .health-fold, .trend-card, .candidate-card, .voice-entry-card, .first-run-guide, .monthly-draft, .activity-card, .anniversary-card, .handoff-card, .button-primary) {
+  border: 1px solid var(--line); box-shadow: none; transform: none; animation: none;
+}
+.app-shell .today-features[data-night="true"] * { animation: none !important; }
+@media print {
+  .visit-sheet, .school-check-sheet { --ink: #000; --muted: #000; --accent: #000; --bg: #fff; --surface: #fff; box-shadow: none !important; border: 0 !important; color: #000 !important; background: #fff !important; }
 }

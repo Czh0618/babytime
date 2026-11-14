@@ -86,7 +86,7 @@ function printSheet() {
       >
         <header class="sheet-head">
           <div>
-            <p class="eyebrow">VACCINATION CHECK</p>
+            <p class="eyebrow">接种查验</p>
             <h2 id="school-sheet-heading">{{ SCHOOL_CHECK_COPY.sheetTitle }}</h2>
             <p class="muted">
               {{ baby.name || "宝宝" }} · 目标日期 {{ formatDate(targetDate) }} ·

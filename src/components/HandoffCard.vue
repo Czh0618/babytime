@@ -86,7 +86,7 @@ function restore() {
   <section class="handoff" aria-labelledby="handoff-title">
     <div class="handoff-head">
       <div>
-        <p class="eyebrow">HANDOFF</p>
+        <p class="eyebrow">照护交接</p>
         <h2 id="handoff-title">今日交接</h2>
         <p class="handoff-hint">
           一句话转给家人。只包含今天的记录，复制后可以自己再改。

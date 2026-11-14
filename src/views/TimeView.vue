@@ -333,7 +333,7 @@ function toggleDay(date: string) {
   min-width: 0;
 }
 /* 夜间把常用照护按钮置顶；slot 内容来自父组件，需要 :deep。 */
-.today-features[data-night="true"] > :deep(.care-summary) {
+.today-features[data-night="true"] > :deep(.quick-log) {
   order: -1;
 }
 .page-topline,
@@ -393,7 +393,8 @@ function toggleDay(date: string) {
 }
 .memory-quote {
   max-width: 260px;
-  font-family: Georgia, "Songti SC", serif;
+  font-family: var(--font-sans);
+  font-weight: 800;
   font-size: clamp(25px, 7vw, 32px);
   line-height: 1.48;
   letter-spacing: 1px;

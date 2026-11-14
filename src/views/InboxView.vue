@@ -52,7 +52,7 @@ function suggestion(candidate: Candidate) {
 <template>
   <section class="inbox-page" aria-labelledby="inbox-heading">
     <header>
-      <p class="eyebrow">Little moments</p>
+      <p class="eyebrow">待整理的时光</p>
       <h1 id="inbox-heading" class="page-heading">值得停下来的瞬间</h1>
       <p class="page-lead">
         {{
@@ -60,7 +60,7 @@ function suggestion(candidate: Candidate) {
             ? hasDemo
               ? "先体验示例建议，也可以整理自己的素材。"
               : "素材已经保存，给它们一个想记住的名字。"
-            : "新的照片和视频，会在这里等你整理。"
+            : "这里保留以前尚未整理的素材；新照片已直接收进今天页。"
         }}
       </p>
     </header>
@@ -187,7 +187,7 @@ function suggestion(candidate: Candidate) {
     <div v-else class="empty-state">
       <div class="empty-icon"><Check :size="27" aria-hidden="true" /></div>
       <h2>每个瞬间都有了归处</h2>
-      <p>新的照片和视频，还会带来新的发现。</p>
+      <p>新照片会直接收进记录，随时可以补充细节。</p>
       <button
         class="button button-secondary"
         type="button"

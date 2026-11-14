@@ -85,9 +85,7 @@ const ordered = computed(() =>
 }
 .recap-intro h3 {
   font:
-    400 30px/1.6 Georgia,
-    "Songti SC",
-    serif;
+    800 30px/1.6 var(--font-sans);
   letter-spacing: 1px;
   margin: 22px 0;
 }

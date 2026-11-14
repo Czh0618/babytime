@@ -107,13 +107,14 @@ const otherSide = computed<TimerSide>(() =>
         v-for="action in context.actions"
         :key="action.id"
         class="quick-button"
+        :data-quick="action.id"
         type="button"
         @click="emit('quick', action.id)"
       >
-        <span>{{ action.label }}</span>
+        <span class="quick-label"><span aria-hidden="true">{{ { feeding: '🍼', diaper: '🧷', asleep: '😴', awake: '🌞' }[action.id] }}</span> {{ action.label }}</span>
         <small v-if="action.id === 'feeding' && context.feedingHint">{{ context.feedingHint }}</small>
       </button>
-      <button v-if="context.repeat" class="quick-button repeat-feeding" type="button" @click="emit('repeat')">同上次 · {{ context.repeat.amountMl }}ml</button>
+      <button v-if="context.repeat" class="quick-button repeat-feeding" data-quick="feeding" type="button" @click="emit('repeat')"><span><span aria-hidden="true">🍼</span> 同上次 · {{ context.repeat.amountMl }}ml</span></button>
     </div>
     <form
       v-if="manualSleepOpen"
@@ -367,4 +368,20 @@ const otherSide = computed<TimerSide>(() =>
 .quick-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .quick-button { display: flex; flex-direction: column; justify-content: center; gap: 5px; min-height: 58px; }
 .quick-button small { font-size: var(--font-xs); font-weight: normal; }
+</style>
+
+<style scoped>
+.quick-log { border-radius: var(--radius); border: 2px solid var(--sticker-border); box-shadow: 4px 4px 0 var(--sticker-shadow); }
+.quick-button { border: 2px solid var(--sticker-border); border-radius: 20px; box-shadow: 3px 3px 0 var(--sticker-shadow); min-height: 76px; font-size: 17px; font-weight: 750; }
+.quick-button[data-quick="feeding"] { background: var(--care-feeding-bg); color: var(--care-feeding-ink); }
+.quick-button[data-quick="diaper"] { background: var(--care-diaper-bg); color: var(--care-diaper-ink); }
+.quick-button[data-quick="asleep"], .quick-button[data-quick="awake"] { background: var(--care-sleep-bg); color: var(--care-sleep-ink); }
+.night-mode.quick-log, .night-mode .quick-button { box-shadow: none; border: 1px solid var(--line); }
+.night-mode .quick-button { background: var(--tint); color: var(--ink); }
+.night-mode .quick-label > span, .night-mode .repeat-feeding [aria-hidden] { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+ .quick-button { transition: transform .12s ease-out, box-shadow .12s ease-out; }
+ .quick-button:active { transform: translate(3px, 3px); box-shadow: none; }
+ .night-mode .quick-button:active { transform: none; }
+}
 </style>

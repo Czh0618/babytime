@@ -196,13 +196,9 @@ function clearData() {
 
 <template>
   <section class="page family-page" aria-labelledby="family-heading">
-    <section class="shortcut-help">
-      <h2 class="section-heading">主屏幕一步记录</h2>
-      <p class="muted">iOS 可在「快捷指令」添加「打开 URL」，填入本站地址加 #quick=feeding（喂奶）、#quick=diaper（尿布）、#quick=asleep（睡着）或 #quick=awake（醒来），再添加到主屏幕。打开即记录，可在今天页撤销或修改。</p>
-    </section>
     <div class="page-heading-row">
       <div>
-        <p class="eyebrow">OUR PRIVATE CORNER</p>
+        <p class="eyebrow">家庭时光</p>
         <h1 id="family-heading" class="page-heading">一个家庭，一本时光</h1>
         <p class="muted page-lede">记录属于你们，如何保存也由你们决定。</p>
       </div>
@@ -220,7 +216,7 @@ function clearData() {
       <div class="card-heading">
         <div class="avatar"><UserRound :size="22" aria-hidden="true" /></div>
         <div>
-          <p class="eyebrow">BABY PROFILE</p>
+          <p class="eyebrow">宝宝档案</p>
           <h2 class="section-heading">
             {{ creating ? "添加宝宝" : baby.name || "宝宝资料" }}
           </h2>
@@ -324,7 +320,7 @@ function clearData() {
     <section class="settings-section" aria-labelledby="privacy-heading">
       <div class="section-heading-row">
         <div>
-          <p class="eyebrow">PRIVATE BY DEFAULT</p>
+          <p class="eyebrow">安心保存</p>
           <h2 id="privacy-heading" class="section-heading">数据与隐私</h2>
         </div>
       </div>
@@ -456,12 +452,16 @@ function clearData() {
       </div>
     </section>
 
+    <section class="shortcut-help">
+      <h2 class="section-heading">主屏幕一步记录</h2>
+      <p class="muted">iOS 可在「快捷指令」添加「打开 URL」，填入本站地址加 #quick=feeding（喂奶）、#quick=diaper（尿布）、#quick=asleep（睡着）或 #quick=awake（醒来），再添加到主屏幕。打开即记录，可在今天页撤销或修改。</p>
+    </section>
     <section class="migration-card" aria-labelledby="migration-heading">
       <div class="migration-icon">
         <Smartphone :size="20" aria-hidden="true" />
       </div>
       <div>
-        <p class="eyebrow">KEEP YOUR RECORDS</p>
+        <p class="eyebrow">留好备份</p>
         <h2 id="migration-heading" class="section-heading">
           {{ migration.title }}
         </h2>
@@ -477,7 +477,7 @@ function clearData() {
     <section class="data-section" aria-labelledby="data-heading">
       <div class="section-heading-row">
         <div>
-          <p class="eyebrow">TAKE CONTROL</p>
+          <p class="eyebrow">数据管理</p>
           <h2 id="data-heading" class="section-heading">带走或清理数据</h2>
         </div>
       </div>
@@ -692,9 +692,7 @@ function clearData() {
 }
 .stat strong {
   font:
-    500 28px/1.2 Georgia,
-    "Songti SC",
-    serif;
+    800 28px/1.2 var(--font-sans);
 }
 .stat small {
   color: var(--muted);

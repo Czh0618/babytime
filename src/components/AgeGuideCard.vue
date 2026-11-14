@@ -54,7 +54,7 @@ function resetToCurrent() {
   <section class="age-guide" aria-labelledby="age-guide-title">
     <div class="guide-heading">
       <div>
-        <p class="eyebrow">GROW WITH THEM</p>
+        <p class="eyebrow">一起长大</p>
         <h2 id="age-guide-title" class="section-heading">
           {{
             isManual
@@ -500,5 +500,12 @@ function resetToCurrent() {
   color: var(--muted);
   font-size: 12px;
   line-height: 1.7;
+}
+</style>
+
+<style scoped>
+@media (prefers-reduced-motion: no-preference) {
+ .focus-check input:checked:focus + span { animation: milestone-celebrate .48s ease-out 1; }
+ @keyframes milestone-celebrate { 0%, 100% { transform: translateY(0); } 40% { transform: translateY(-4px) rotate(-1deg); color: var(--accent); } 70% { transform: translateY(1px); } }
 }
 </style>

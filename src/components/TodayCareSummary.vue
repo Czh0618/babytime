@@ -116,6 +116,7 @@ const latest = computed(() =>
         v-for="item in categories"
         :key="item.kind"
         class="care-summary-item"
+        :data-care="item.kind"
         type="button"
         :aria-label="
           latest[item.kind]
@@ -271,4 +272,16 @@ const latest = computed(() =>
     padding: 15px 10px;
   }
 }
+</style>
+
+<style scoped>
+.care-summary-item { border: 2px solid var(--sticker-border); border-radius: 20px; box-shadow: 3px 3px 0 var(--sticker-shadow); }
+.care-summary-item[data-care="feeding"] { background: var(--care-feeding-bg); color: var(--care-feeding-ink); }
+.care-summary-item[data-care="sleep"] { background: var(--care-sleep-bg); color: var(--care-sleep-ink); }
+.care-summary-item[data-care="diaper"] { background: var(--care-diaper-bg); color: var(--care-diaper-ink); }
+.care-summary-item[data-care="temperature"] { background: var(--care-temperature-bg); color: var(--care-temperature-ink); }
+.care-summary-item[data-care="medicine"] { background: var(--care-medicine-bg); color: var(--care-medicine-ink); }
+.care-summary-item :is(strong, .care-summary-label, .care-summary-value) { color: inherit; }
+.care-summary-item strong { font-family: var(--font-numbers); font-weight: 750; }
+.night-mode .care-summary-item { background: var(--tint); color: var(--ink); box-shadow: none; border: 1px solid var(--line); }
 </style>

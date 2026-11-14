@@ -1,23 +1,37 @@
 :root {
   color-scheme: light;
   --font-xs: 11px; /* 全站最小字号，不要再写更小的值 */
-  --bg: #faf7f2;
-  --surface: #fffdf9;
-  --ink: #302d28;
-  --muted: #756d62;
-  --line: #e9e1d6;
-  --tint: #eee7dc;
-  --accent: #73543c;
-  --on-accent: #fffdf9;
-  --sage: #e9eee6;
-  --sage-ink: #456249;
-  --radius: 18px;
-  --danger: #a14d3b;
+  --bg: #fff6d8;
+  --surface: #fffdf2;
+  --ink: #392d2b;
+  --muted: #70605a;
+  --line: #ddc5a6;
+  --tint: #ffe8c9;
+  --accent: #a93628;
+  --on-accent: #fffdf2;
+  --sage: #deefd9;
+  --sage-ink: #365c36;
+  --radius: 24px;
+  --sticker-border: #654637;
+  --sticker-shadow: #c5a67d;
+  --care-feeding-bg: #ffe5c6;
+  --care-feeding-ink: #763b25;
+  --care-sleep-bg: #e9e2ff;
+  --care-sleep-ink: #514070;
+  --care-diaper-bg: #dbefd5;
+  --care-diaper-ink: #375d37;
+  --care-temperature-bg: #ffdddd;
+  --care-temperature-ink: #873a3a;
+  --care-medicine-bg: #d7eeed;
+  --care-medicine-ink: #275d5b;
+
   --danger: #a14d3b;
   --danger-bg: #f7e5df;
   --danger-ink: #8d3f31;
-  --rose: #f0e3de;
-  --rose-ink: #9b7668;
+  --rose: #ffe2db;
+  --rose-ink: #873d35;
+  --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-numbers: ui-rounded, "SF Pro Rounded", var(--font-sans);
   font-family:
     Inter,
     -apple-system,
@@ -35,40 +49,66 @@
 /* 深色主题：跟随系统，或家庭页手动指定。两套选择器覆盖「系统暗 + 跟随」与「手动深色」。 */
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #1c1916;
-  --surface: #26221e;
-  --ink: #f2ece3;
-  --muted: #b8ac9c;
-  --line: #3d372f;
-  --tint: #322c25;
-  --accent: #d8b38c;
-  --on-accent: #241d16;
-  --sage: #27352a;
-  --sage-ink: #bcd7c0;
-  --danger: #e08b78;
+  --sticker-border: #ae8a6b;
+  --sticker-shadow: #100d0b;
+  --care-feeding-bg: #4c3427;
+  --care-feeding-ink: #ffcf9e;
+  --care-sleep-bg: #3a324c;
+  --care-sleep-ink: #dfd0ff;
+  --care-diaper-bg: #2c402d;
+  --care-diaper-ink: #c8eab9;
+  --care-temperature-bg: #4d2e30;
+  --care-temperature-ink: #ffd1cc;
+  --care-medicine-bg: #263f3e;
+  --care-medicine-ink: #b8e6e1;
+
+  --bg: #211d1a;
+  --surface: #302925;
+  --ink: #fff0dc;
+  --muted: #cebaa5;
+  --line: #745f50;
+  --tint: #40342e;
+  --accent: #ff9b82;
+  --on-accent: #34231d;
+  --sage: #29382a;
+  --sage-ink: #c4dfba;
+  --danger: #f3a18f;
   --danger-bg: #3a2420;
   --danger-ink: #f0b3a5;
-  --rose: #382a27;
-  --rose-ink: #d9b3a8;
+  --rose: #442d2c;
+  --rose-ink: #ffd0c4;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
-    --bg: #1c1916;
-    --surface: #26221e;
-    --ink: #f2ece3;
-    --muted: #b8ac9c;
-    --line: #3d372f;
-    --tint: #322c25;
-    --accent: #d8b38c;
-    --on-accent: #241d16;
-    --sage: #27352a;
-    --sage-ink: #bcd7c0;
-    --danger: #e08b78;
+    --sticker-border: #ae8a6b;
+    --sticker-shadow: #100d0b;
+    --care-feeding-bg: #4c3427;
+    --care-feeding-ink: #ffcf9e;
+    --care-sleep-bg: #3a324c;
+    --care-sleep-ink: #dfd0ff;
+    --care-diaper-bg: #2c402d;
+    --care-diaper-ink: #c8eab9;
+    --care-temperature-bg: #4d2e30;
+    --care-temperature-ink: #ffd1cc;
+    --care-medicine-bg: #263f3e;
+    --care-medicine-ink: #b8e6e1;
+
+    --bg: #211d1a;
+    --surface: #302925;
+    --ink: #fff0dc;
+    --muted: #cebaa5;
+    --line: #745f50;
+    --tint: #40342e;
+    --accent: #ff9b82;
+    --on-accent: #34231d;
+    --sage: #29382a;
+    --sage-ink: #c4dfba;
+    --danger: #f3a18f;
     --danger-bg: #3a2420;
     --danger-ink: #f0b3a5;
-    --rose: #382a27;
-    --rose-ink: #d9b3a8;
+    --rose: #442d2c;
+    --rose-ink: #ffd0c4;
   }
 }
 *,
@@ -167,15 +207,12 @@ input[type="datetime-local"] {
 }
 .page-heading {
   font:
-    400 29px/1.45 Georgia,
-    "Songti SC",
-    "STSong",
-    serif;
+    800 29px/1.45 var(--font-sans);
   letter-spacing: 0.4px;
 }
 .section-heading {
   font-size: 18px;
-  font-weight: 500;
+  font-weight: 700;
   line-height: 1.55;
 }
 .fine-print {
@@ -189,7 +226,7 @@ input[type="datetime-local"] {
   font-size: 13px;
   line-height: 1.7;
   color: var(--danger);
-  background: #f8eae4;
+  background: var(--danger-bg);
   padding: 11px 13px;
   border-radius: 10px;
 }
@@ -200,7 +237,7 @@ input[type="datetime-local"] {
   font-size: 12px;
   line-height: 1.7;
   color: var(--danger);
-  background: #f8eae4;
+  background: var(--danger-bg);
   padding: 13px;
   border-radius: 12px;
 }

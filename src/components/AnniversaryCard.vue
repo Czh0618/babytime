@@ -47,7 +47,7 @@ async function writeCopy() {
   <section class="anniversary" aria-labelledby="anniversary-title">
     <div class="anniversary-head">
       <div>
-        <p class="eyebrow">A DAY TO REMEMBER</p>
+        <p class="eyebrow">值得记住的一天</p>
         <h2 id="anniversary-title">{{ anniversary.title }}</h2>
         <p class="anniversary-copy">{{ shown }}</p>
       </div>

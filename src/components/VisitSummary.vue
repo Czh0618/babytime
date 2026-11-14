@@ -12,7 +12,7 @@ const emit = defineEmits<{ close: []; print: []; csv: [] }>();
   <section class="visit-sheet" aria-labelledby="visit-heading">
     <header class="visit-head">
       <div>
-        <p class="eyebrow">VISIT SUMMARY</p>
+        <p class="eyebrow">就诊摘要</p>
         <h2 id="visit-heading">{{ babyName }} · 就诊摘要</h2>
         <p class="muted">
           {{ formatDate(summary.from) }} — {{ formatDate(summary.to) }} · 共
