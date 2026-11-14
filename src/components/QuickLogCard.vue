@@ -8,12 +8,13 @@ import {
   type ActiveTimer,
   type TimerSide,
 } from "../domain/timer";
-import { QUICK_ACTIONS, type QuickKind } from "../domain/quick";
+import { type quickContext, type QuickKind } from "../domain/quick";
 import { formatTime } from "../domain/date";
 
 const props = withDefaults(
   defineProps<{
     timer: ActiveTimer | null;
+    context: ReturnType<typeof quickContext>;
     recent?: { id: string; label: string; at: string } | null;
     night?: boolean;
   }>(),
@@ -21,6 +22,7 @@ const props = withDefaults(
 );
 const emit = defineEmits<{
   quick: [kind: QuickKind];
+  repeat: [];
   undo: [id: string];
   edit: [id: string];
   manualSleep: [asleep: string, awake: string];
@@ -102,14 +104,16 @@ const otherSide = computed<TimerSide>(() =>
     </div>
     <div class="quick-actions">
       <button
-        v-for="action in QUICK_ACTIONS"
+        v-for="action in context.actions"
         :key="action.id"
         class="quick-button"
         type="button"
         @click="emit('quick', action.id)"
       >
-        {{ action.label }}
+        <span>{{ action.label }}</span>
+        <small v-if="action.id === 'feeding' && context.feedingHint">{{ context.feedingHint }}</small>
       </button>
+      <button v-if="context.repeat" class="quick-button repeat-feeding" type="button" @click="emit('repeat')">同上次 · {{ context.repeat.amountMl }}ml</button>
     </div>
     <form
       v-if="manualSleepOpen"
@@ -357,4 +361,10 @@ const otherSide = computed<TimerSide>(() =>
     font-size: 13px;
   }
 }
+</style>
+
+<style scoped>
+.quick-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.quick-button { display: flex; flex-direction: column; justify-content: center; gap: 5px; min-height: 58px; }
+.quick-button small { font-size: var(--font-xs); font-weight: normal; }
 </style>

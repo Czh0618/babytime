@@ -47,6 +47,8 @@ import {
 import { voiceDraftToEntry } from "./domain/voice-parser";
 import {
   manualSleepDraft,
+  quickContext,
+  repeatFeedingDraft,
   quickActionLabel,
   quickCareDraft,
   wakeUpCare,
@@ -169,9 +171,12 @@ const suggestingId = ref("");
 const aiReady = computed(() => aiAvailable());
 const backupDismissed = ref(false);
 const lastBackupAt = ref<string | null>(null);
+const contextNow = ref(new Date());
+const quickState = computed(() => quickContext(entries.value, contextNow.value));
 const night = ref(isNightTime(new Date()));
 let nightTimer: ReturnType<typeof setInterval> | undefined;
 function refreshNight() {
+  contextNow.value = new Date();
   night.value = isNightTime(new Date());
 }
 const showBackupReminder = computed(() =>
@@ -354,7 +359,7 @@ const showFirstRun = computed(
 );
 
 /** 一键快记：默认当前时间，记完可以立刻补充详情或撤销；点「醒来」可闭合进行中的睡眠。 */
-function quickLog(kind: QuickKind) {
+function quickLog(kind: QuickKind, repeat = false) {
   const now = new Date();
   if (kind === "awake") {
     const sleeping = ongoingSleep(entries.value, now);
@@ -389,7 +394,9 @@ function quickLog(kind: QuickKind) {
       return;
     }
   }
-  const draft = quickCareDraft(kind, now);
+  const draft = repeat && quickState.value.repeat
+    ? repeatFeedingDraft(quickState.value.repeat, now) : quickCareDraft(kind, now);
+  contextNow.value = now;
   void perform(async () => {
     const id = await model.addQuickEntry(draft);
     recentQuick.value = { id, label: quickActionLabel(kind), at: draft.capturedAt };
@@ -946,6 +953,22 @@ onBeforeUnmount(() => {
               @demo="perform(model.loadDemo, '已加载示例，可随时在家庭页清除。')"
               @dismiss="dismissGuide"
             />
+            <QuickLogCard
+              :timer="currentTimer"
+              :context="quickState"
+              :recent="recentQuick"
+              :night="night"
+              @quick="quickLog"
+              @repeat="quickLog('feeding', true)"
+              @undo="undoQuick"
+              @edit="editQuick"
+              @manual-sleep="manualSleep"
+              @start="startTimer"
+              @switch="switchTimer"
+              @finish="finishTimer"
+              @cancel="cancelTimer"
+            />
+            <VoiceEntryCard @start="openVoice" />
             <BackupReminder
               v-if="showBackupReminder"
               @export="downloadBackup"
@@ -957,20 +980,6 @@ onBeforeUnmount(() => {
               :ai-ready="aiReady"
               :baby-name="activeProfile.name"
               @dismiss="anniversaryDismissed = true"
-            />
-            <VoiceEntryCard @start="openVoice" />
-            <QuickLogCard
-              :timer="currentTimer"
-              :recent="recentQuick"
-              :night="night"
-              @quick="quickLog"
-              @undo="undoQuick"
-              @edit="editQuick"
-              @manual-sleep="manualSleep"
-              @start="startTimer"
-              @switch="switchTimer"
-              @finish="finishTimer"
-              @cancel="cancelTimer"
             />
             <TodayCareSummary
               :entries="entries"

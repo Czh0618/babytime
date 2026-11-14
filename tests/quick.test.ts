@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   QUICK_ACTIONS,
+  quickContext,
+  repeatFeedingDraft,
   manualSleepDraft,
   quickActionLabel,
   quickCareDraft,
@@ -86,4 +88,20 @@ test("补记睡眠只填两个时间：跨午夜、醒来晚于现在都往前�
 
   assert.equal(manualSleepDraft("08:41", "08:41", now), null, "两个时间相同");
   assert.equal(manualSleepDraft("", "08:41", now), null, "没填睡着时间");
+});
+
+test("P9.1 快记根据睡眠和最近喂奶提供上下文，亲喂不重复量", () => {
+  const feeding = { ...quickCareDraft("feeding", at), id: "f", favorite: false,
+    care: { sourceText: "喂奶", kind: "feeding" as const, amountMl: 90, feedingMethod: "bottle-formula" as const } };
+  const now = new Date("2026-11-07T10:16:00");
+  const state = quickContext([feeding], now);
+  assert.equal(state.feedingHint, "距上次 1 小时 35 分");
+  assert.deepEqual(state.actions.map(a => a.id), ["feeding", "diaper", "asleep"]);
+  assert.equal(repeatFeedingDraft(state.repeat!, now).care?.amountMl, 90);
+  assert.equal(repeatFeedingDraft(state.repeat!, now).care?.feedingMethod, "bottle-formula");
+  assert.equal(quickContext([{ ...feeding, care: { ...feeding.care, feedingMethod: "breast" } }], now).repeat, undefined);
+  assert.equal(quickContext([], now).feedingHint, "");
+  const asleep = { ...quickCareDraft("asleep", at), id: "s", favorite: false };
+  assert.deepEqual(quickContext([asleep], now).actions.map(a => a.id), ["feeding", "diaper", "awake"]);
+  assert.equal(quickContext([{ ...feeding, capturedAt: "2026-11-08T10:00" }], now).repeat, undefined);
 });

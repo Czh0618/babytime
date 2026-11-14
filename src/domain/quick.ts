@@ -1,6 +1,8 @@
 import { localDateTime } from "./date.ts";
 import { CARE_LABELS } from "./care-types.ts";
 import type { CareKind, CareObservation } from "./care-types.ts";
+import { ongoingSleep } from "./sleep.ts";
+import type { GrowthEntry } from "../types.ts";
 import type { EntryDraft } from "../types.ts";
 
 /**
@@ -96,4 +98,27 @@ export function manualSleepDraft(
       sourceText: `补记：${asleep} 睡着，${awake} 醒来`,
     },
   };
+}
+
+/** 只参考已经发生的喂奶；亲喂、辅食、吸奶不提供重复奶量。 */
+export function quickContext(entries: GrowthEntry[], now = new Date()) {
+  const sleeping = ongoingSleep(entries, now);
+  const latest = entries.filter(entry => entry.care?.kind === "feeding" &&
+    entry.care.feedingMethod !== "solid" && entry.care.feedingMethod !== "pump" &&
+    Date.parse(entry.capturedAt) <= now.getTime())
+    .sort((a, b) => Date.parse(b.capturedAt) - Date.parse(a.capturedAt))[0];
+  const minutes = latest ? Math.floor((now.getTime() - Date.parse(latest.capturedAt)) / 60_000) : 0;
+  const care = latest?.care;
+  const repeat = care?.amountMl && (care.feedingMethod === "bottle-formula" || care.feedingMethod === "bottle-breastmilk")
+    ? { amountMl: care.amountMl, feedingMethod: care.feedingMethod } : undefined;
+  return {
+    actions: QUICK_ACTIONS.filter(action => action.id !== (sleeping ? "asleep" : "awake")),
+    feedingHint: latest ? `距上次 ${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分` : "",
+    repeat,
+  };
+}
+
+export function repeatFeedingDraft(repeat: Pick<CareObservation, "amountMl" | "feedingMethod">, now = new Date()): EntryDraft {
+  const draft = quickCareDraft("feeding", now);
+  return { ...draft, care: { ...draft.care!, ...repeat } };
 }
