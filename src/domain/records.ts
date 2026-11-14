@@ -1,3 +1,4 @@
+import { validRecapMeasurements } from "./recap-draft.ts";
 import type {
   Candidate,
   EntryDraft,
@@ -132,6 +133,7 @@ export function validateRecap(
   draft: RecapDraft,
   entries: GrowthEntry[],
 ): string | null {
+  if (!validRecapMeasurements(draft.measurements)) return "测量数值无效，请核对。";
   if (!draft.title.trim()) return "请给这份回顾取个名字。";
   if (!draft.dateFrom || !draft.dateTo || draft.dateFrom > draft.dateTo)
     return "请选择有效的日期范围。";

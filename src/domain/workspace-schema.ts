@@ -1,3 +1,4 @@
+import { validRecapMeasurements } from "./recap-draft.ts";
 import { MAX_ENTRY_MEDIA } from "../types.ts";
 import type { BabyProfile, StoredWorkspace, Workspace } from "../types";
 
@@ -307,6 +308,7 @@ function validBackupWorkspace(workspace: StoredWorkspace): boolean {
     validItems(workspace.recaps, (item) =>
       typeof item.title === "string" && typeof item.dateFrom === "string" &&
       typeof item.dateTo === "string" && typeof item.createdAt === "string" &&
+      validRecapMeasurements(item.measurements) &&
       Array.isArray(item.entryIds) && item.entryIds.every((id) => typeof id === "string")) &&
     (workspace.vaccinations === undefined ||
       validItems(workspace.vaccinations, (item) =>

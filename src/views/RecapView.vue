@@ -15,8 +15,8 @@ import {
 } from "@lucide/vue";
 import MediaTile from "../components/MediaTile.vue";
 import TrendChart from "../components/TrendChart.vue";
-import { formatDate, formatTime } from "../domain/date";
-import { suggestMonthlyRecap } from "../domain/recap-draft";
+import { localDate, formatDate, formatTime } from "../domain/date";
+import { suggestMonthlyRecap, recapMeasurementText } from "../domain/recap-draft";
 import {
   RECAP_SYSTEM_PROMPT,
   buildRecapUserPrompt,
@@ -50,6 +50,7 @@ const emit = defineEmits<{
 
 const creating = ref(false);
 const title = ref("");
+const draftMeasurements = ref<RecapDraft["measurements"]>();
 const dateFrom = ref("");
 const dateTo = ref("");
 const selected = ref<string[]>([]);
@@ -57,7 +58,7 @@ const notice = ref("");
 const pendingCreate = ref<string | null>(null);
 const draftDismissed = ref(false);
 /** 上个月的回顾草稿：按收藏与里程碑预选，确认后才保存。 */
-const monthlyDraft = computed(() => suggestMonthlyRecap(props.entries));
+const monthlyDraft = computed(() => suggestMonthlyRecap(props.entries, localDate(), props.media));
 
 const aiBusy = ref(false);
 const aiError = ref("");
@@ -74,6 +75,7 @@ async function useMonthlyDraft() {
   const draft = monthlyDraft.value;
   if (!draft) return;
   title.value = draftTitle.value;
+  draftMeasurements.value = draft.measurements;
   dateFrom.value = draft.dateFrom;
   dateTo.value = draft.dateTo;
   creating.value = true;
@@ -82,7 +84,7 @@ async function useMonthlyDraft() {
   selected.value = draft.entryIds;
   notice.value = aiTitleText.value
     ? "已带上 AI 建议的标题，可以按收藏和里程碑预选的瞬间再增减。"
-    : "已按收藏和里程碑预选上个月的瞬间，可以增减后再保存。";
+    : "已预选上个月的瞬间，可以增减后再保存。";
 }
 
 /** 用 AI 给这份草稿起标题与一句短文；只发标题列表，不发图片。 */
@@ -190,6 +192,7 @@ watch(
     pendingCreate.value = null;
     creating.value = false;
     title.value = "";
+    draftMeasurements.value = undefined;
     dateFrom.value = "";
     dateTo.value = "";
     selected.value = [];
@@ -234,6 +237,7 @@ function startCreating() {
 }
 
 function cancelCreating() {
+  draftMeasurements.value = undefined;
   creating.value = false;
   notice.value = "";
 }
@@ -255,6 +259,7 @@ function createRecap() {
     entryIds: [...selected.value],
     dateFrom: dateFrom.value,
     dateTo: dateTo.value,
+    ...(draftMeasurements.value && dateFrom.value === monthlyDraft.value?.dateFrom && dateTo.value === monthlyDraft.value?.dateTo ? { measurements: draftMeasurements.value } : {}),
   };
   pendingCreate.value = `${draft.title}|${draft.entryIds.join(",")}`;
   notice.value = "";
@@ -293,6 +298,7 @@ function createRecap() {
           已预选 {{ monthlyDraft.entryIds.length }}
           个瞬间（收藏与里程碑优先），确认后才会保存。
         </p>
+        <p v-if="monthlyDraft.measurements" class="muted">{{ recapMeasurementText(monthlyDraft.measurements) }}（以医生为准）</p>
         <p v-if="aiTitleText" class="muted ai-suggestion">
           AI 建议 · {{ aiNote || "点「用它生成」把这个标题带进回顾。" }}
         </p>
@@ -348,6 +354,7 @@ function createRecap() {
       class="recap-builder surface"
       @submit.prevent="createRecap"
     >
+      <p v-if="draftMeasurements" class="muted">{{ recapMeasurementText(draftMeasurements) }}（以医生为准）</p>
       <div class="builder-topline">
         <div>
           <p class="eyebrow">MAKE A MEMORY</p>

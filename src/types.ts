@@ -128,6 +128,8 @@ export interface MediaSlotInput {
 }
 
 export interface RecapDraft {
+  /** 月度草稿附带的最近测量数值；旧回顾可缺省。 */
+  measurements?: { heightCm?: number; weightKg?: number };
   title: string;
   entryIds: string[];
   dateFrom: string;

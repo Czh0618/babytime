@@ -4,6 +4,7 @@ import { computed } from "vue";
 import ModalDialog from "./ModalDialog.vue";
 import MediaTile from "./MediaTile.vue";
 import type { GrowthEntry, MediaAsset, Recap } from "../types";
+import { recapMeasurementText } from "../domain/recap-draft";
 import { formatDate } from "../domain/date";
 import { describeCare } from "../domain/care-records";
 const props = defineProps<{
@@ -33,6 +34,7 @@ const ordered = computed(() =>
     <div class="recap-intro">
       <p>{{ babyName }}的成长手记</p>
       <h3>和你一起，<br />记住这些小日子。</h3>
+      <p v-if="recap.measurements">{{ recapMeasurementText(recap.measurements) }}（以医生为准）</p>
       <p>{{ formatDate(recap.dateFrom) }} — {{ formatDate(recap.dateTo) }}</p>
     </div>
     <article v-for="entry in ordered" :key="entry.id" class="recap-moment">
