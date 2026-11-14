@@ -238,14 +238,14 @@
     left: 0;
     right: 0;
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 4px;
     z-index: 10;
     padding: 9px max(12px, calc((100% - 560px) / 2))
       calc(10px + env(safe-area-inset-bottom));
     margin: 0;
     border-top: 1px solid var(--line);
-    background: #fffdf9f5;
+    background: color-mix(in srgb, var(--surface) 96%, transparent);
     backdrop-filter: blur(12px);
   }
   .app-nav a {
