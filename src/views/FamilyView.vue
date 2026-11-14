@@ -196,6 +196,10 @@ function clearData() {
 
 <template>
   <section class="page family-page" aria-labelledby="family-heading">
+    <section class="shortcut-help">
+      <h2 class="section-heading">主屏幕一步记录</h2>
+      <p class="muted">iOS 可在「快捷指令」添加「打开 URL」，填入本站地址加 #quick=feeding（喂奶）、#quick=diaper（尿布）、#quick=asleep（睡着）或 #quick=awake（醒来），再添加到主屏幕。打开即记录，可在今天页撤销或修改。</p>
+    </section>
     <div class="page-heading-row">
       <div>
         <p class="eyebrow">OUR PRIVATE CORNER</p>

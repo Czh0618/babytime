@@ -22,5 +22,27 @@
       "type": "image/png",
       "purpose": "any"
     }
+  ],
+  "shortcuts": [
+    {
+      "name": "记一次喂奶",
+      "short_name": "记一次喂奶",
+      "url": "/#quick=feeding"
+    },
+    {
+      "name": "记一次尿布",
+      "short_name": "记一次尿布",
+      "url": "/#quick=diaper"
+    },
+    {
+      "name": "记下睡着",
+      "short_name": "记下睡着",
+      "url": "/#quick=asleep"
+    },
+    {
+      "name": "记下醒来",
+      "short_name": "记下醒来",
+      "url": "/#quick=awake"
+    }
   ]
 }

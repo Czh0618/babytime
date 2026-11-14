@@ -54,6 +54,7 @@ import {
   wakeUpCare,
   type QuickKind,
 } from "./domain/quick";
+import { resolveQuickLink } from "./domain/quick-link";
 import { ongoingSleep } from "./domain/sleep";
 import { readActiveTimers, writeActiveTimers } from "./lib/timer";
 import { localDateTime } from "./domain/date";
@@ -254,8 +255,16 @@ function navigate(destination: Tab) {
   if (tab.value !== destination) location.hash = destination;
   tab.value = destination;
 }
+function consumeQuickLink() {
+  const action = resolveQuickLink(location.hash, !loading.value && !storageError.value && !busy.value);
+  if (!action) return;
+  history.replaceState(history.state, "", action.nextHash);
+  tab.value = "time";
+  quickLog(action.kind);
+}
 function onHashChange() {
   tab.value = currentTab();
+  consumeQuickLink();
   overlay.value = null;
   formError.value = "";
 }
@@ -850,7 +859,10 @@ onMounted(() => {
   document.addEventListener("visibilitychange", syncWhenVisible);
   window.addEventListener("online", syncOnline);
   nightTimer = setInterval(refreshNight, 60_000);
-  void model.load().then(() => syncNow());
+  void model.load().then(() => {
+    consumeQuickLink();
+    return syncNow();
+  });
 });
 onBeforeUnmount(() => {
   window.removeEventListener("hashchange", onHashChange);
