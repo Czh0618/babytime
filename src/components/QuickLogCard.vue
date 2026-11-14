@@ -15,7 +15,7 @@ const props = withDefaults(
   defineProps<{
     timer: ActiveTimer | null;
     context: ReturnType<typeof quickContext>;
-    recent?: { id: string; label: string; at: string } | null;
+    recent?: { id: string; label: string; at: string; editLabel?: string } | null;
     night?: boolean;
   }>(),
   { night: false, recent: null },
@@ -150,7 +150,7 @@ const otherSide = computed<TimerSide>(() =>
     <p v-if="recent" class="quick-undo" role="status">
       已记下 {{ recent.label }} · {{ formatTime(recent.at) }}
       <button class="link-button" type="button" @click="emit('edit', recent.id)">
-        补充详情
+        {{ recent.editLabel || "补充详情" }}
       </button>
       <button class="link-button" type="button" @click="emit('undo', recent.id)">
         撤销

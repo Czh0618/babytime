@@ -104,6 +104,7 @@ import type {
 type Overlay =
   | { kind: "import" }
   | { kind: "voice" }
+  | { kind: "batchEdit"; ids: string[] }
   | {
       kind: "editor";
       candidate?: Candidate;
@@ -347,6 +348,8 @@ const recentQuick = ref<{
   label: string;
   at: string;
   previousDraft?: EntryDraft;
+  ids?: string[];
+  editLabel?: string;
 } | null>(null);
 let quickTimer: ReturnType<typeof setTimeout> | undefined;
 const guideSeen = ref(readFlag("babytime.guideSeen"));
@@ -406,6 +409,13 @@ function quickLog(kind: QuickKind, repeat = false) {
 }
 
 function undoQuick(id: string) {
+  const batch = recentQuick.value?.ids;
+  if (batch) {
+    void perform(() => model.undoImport(batch), "已撤销这批语音记录。");
+    recentQuick.value = null;
+    clearTimeout(quickTimer);
+    return;
+  }
   const entry = workspace.value.entries.find((item) => item.id === id);
   const previousDraft =
     recentQuick.value?.id === id ? recentQuick.value.previousDraft : undefined;
@@ -423,6 +433,10 @@ function undoQuick(id: string) {
 }
 
 function editQuick(id: string) {
+  if (recentQuick.value?.ids && recentQuick.value.ids.length > 1) {
+    overlay.value = { kind: "batchEdit", ids: recentQuick.value.ids };
+    return;
+  }
   const entry = workspace.value.entries.find((item) => item.id === id);
   recentQuick.value = null;
   clearTimeout(quickTimer);
@@ -574,7 +588,7 @@ async function saveEntry(draft: EntryDraft, slots: MediaSlotInput[]) {
   }
 }
 
-async function saveVoice(drafts: VoiceDraft[], batchId: string) {
+async function saveVoice(drafts: VoiceDraft[], batchId: string, direct = false) {
   let count = 0;
   if (
     await perform(async () => {
@@ -583,7 +597,13 @@ async function saveVoice(drafts: VoiceDraft[], batchId: string) {
   ) {
     overlay.value = null;
     navigate("time");
-    say(count ? `已保存 ${count} 条照护记录。` : "这批照护记录已经保存。");
+    if (direct && count) {
+      const inputIds = new Set(drafts.map(draft => `${batchId}:${draft.id}`));
+      const saved = entries.value.filter(entry => inputIds.has(entry.care?.inputId ?? ""));
+      recentQuick.value = { id: saved[0]!.id, ids: saved.map(entry => entry.id), label: `${count} 条`, at: localDateTime(), editLabel: "修改" };
+      clearTimeout(quickTimer);
+      quickTimer = setTimeout(() => recentQuick.value = null, 12_000);
+    } else say(count ? `已保存 ${count} 条照护记录。` : "这批照护记录已经保存。");
   }
 }
 
@@ -1111,6 +1131,15 @@ onBeforeUnmount(() => {
       @import="importFiles"
       @manual="overlay = { kind: 'editor' }"
     />
+    <ModalDialog v-if="overlay?.kind === 'batchEdit'" title="修改刚记下的记录" @close="overlay = null">
+      <div class="batch-edit-list">
+        <template v-for="id in overlay.ids" :key="id">
+          <button v-if="entries.find(entry => entry.id === id)" class="button button-secondary full-width" @click="overlay = { kind: 'editor', entry: entries.find(entry => entry.id === id) }">
+            {{ entries.find(entry => entry.id === id)?.title }}
+          </button>
+        </template>
+      </div>
+    </ModalDialog>
     <VoiceEntryDialog
       v-if="overlay?.kind === 'voice'"
       :busy="busy"

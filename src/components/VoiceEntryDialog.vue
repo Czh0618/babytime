@@ -18,6 +18,7 @@ import {
   type FeedingMethod,
   type VoiceDraft,
 } from "../domain/care-types";
+import { canDirectSaveVoice } from "../domain/voice-direct";
 import { localDateTime } from "../domain/date";
 import { describeCare } from "../domain/care-records";
 import { VACCINES_2026 } from "../data/vaccines-2026";
@@ -46,7 +47,7 @@ import {
 const props = defineProps<{ busy: boolean; error?: string }>();
 const emit = defineEmits<{
   close: [];
-  save: [drafts: VoiceDraft[], batchId: string];
+  save: [drafts: VoiceDraft[], batchId: string, direct?: boolean];
 }>();
 
 const batchId = createId();
@@ -210,13 +211,14 @@ function stopWhenHidden() {
 }
 
 function parseText() {
-  if (!canParse.value) return;
+  if (!canParse.value || props.busy) return;
   textError.value = "";
   aiError.value = "";
   aiUsed.value = false;
   const next = parseVoiceTranscript(transcript.value);
   drafts.value = next;
   parsedSource.value = transcript.value;
+  if (canDirectSaveVoice(next, "local")) emit("save", next, batchId, true);
   if (!next.length)
     textError.value =
       "没有整理出明确事件，可以继续编辑原话，或保存为日常备注。";
