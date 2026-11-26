@@ -230,3 +230,14 @@ test("P6.3 口语相对分钟与昨晚/今早时间解析", () => {
   assert.equal(thisMorning!.capturedAt, "2026-11-04T07:15");
   assert.equal(thisMorning!.needsTimeConfirmation, false);
 });
+
+test("喂奶没写单位的两三位数默认按毫升，时间、分钟与其他单位的数字不算", () => {
+  const amount = (text: string) => parseVoiceTranscript(text, now)[0]!.amountMl;
+  assert.equal(amount("刚喝了90奶粉"), 90);
+  assert.equal(amount("下午3点20喝了120奶"), 120);
+  assert.equal(amount("15分钟前喝奶 150"), 150);
+  assert.equal(amount("吸奶110"), 110);
+  assert.equal(amount("喝了90毫升奶，一共 30 分钟"), 90);
+  for (const text of ["亲喂左边15分钟", "喂奶20分钟", "亲喂 20", "喝了2次奶", "下午3点20喝了奶", "吃了辅食南瓜泥 50", "喝奶 5"])
+    assert.equal(amount(text), undefined, text);
+});

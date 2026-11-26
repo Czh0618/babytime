@@ -390,15 +390,26 @@ function parseClause(
             /睡了\s*([0-9零〇一二两三四五六七八九十百]+)\s*分钟?/,
           ) ?? 0) || undefined
       : undefined;
-  const amountMl =
-    kind === "feeding"
-      ? numberAfter(
-          clause,
-          /([0-9零〇一二两三四五六七八九十百]+)\s*(?:毫升|ml|ML)/,
-        )
-      : undefined;
   const feedingFields =
     kind === "feeding" ? parseFeedingFields(clause) : {};
+  const timed =
+    feedingFields.leftMinutes ?? feedingFields.rightMinutes ?? feedingFields.feedingMinutes;
+  const amountMl =
+    kind === "feeding"
+      ? (numberAfter(
+          clause,
+          /([0-9零〇一二两三四五六七八九十百]+)\s*(?:毫升|ml|ML)/,
+        ) ??
+        // 没写单位的两三位数默认按毫升；亲喂、辅食和带分钟数的不猜，时间与其他单位的数字不算。
+        (timed === undefined &&
+        feedingFields.feedingMethod !== "breast" &&
+        feedingFields.feedingMethod !== "solid"
+          ? numberAfter(
+              clause,
+              /(?<![0-9.:：点])([0-9]{2,3})(?![0-9.]|\s*(?:[:：点分秒小次个天号日月岁周年度℃勺克片袋滴口碗斤%a-zA-Z]|公斤))/,
+            )
+          : undefined))
+      : undefined;
   const diaper =
     kind === "diaper"
       ? /(?:便便|拉臭|脏)/.test(clause)
