@@ -25,7 +25,7 @@ import VoiceEntryDialog from "./components/VoiceEntryDialog.vue";
 import VoiceEntryCard from "./components/VoiceEntryCard.vue";
 import AiSettingsDialog from "./components/AiSettingsDialog.vue";
 import SyncSettingsDialog from "./components/SyncSettingsDialog.vue";
-import { refreshSyncState } from "./lib/sync-service";
+import { refreshSyncState, syncState } from "./lib/sync-service";
 import { refreshMediaSyncState } from "./lib/media-sync";
 import BackupReminder from "./components/BackupReminder.vue";
 import QuickLogCard from "./components/QuickLogCard.vue";
@@ -934,8 +934,13 @@ onBeforeUnmount(() => {
         <Plus :size="16" />照片或文字
       </button>
       <div class="sidebar-foot">
-        <span><HardDrive :size="14" />仅保存在当前浏览器</span
-        ><span><LockKeyhole :size="14" />素材不自动上传</span>
+        <template v-if="!syncState.enabled">
+          <span><HardDrive :size="14" />仅保存在当前浏览器</span
+          ><span><LockKeyhole :size="14" />素材不自动上传</span>
+        </template>
+        <span v-else
+          ><HardDrive :size="14" />保存在本机与你的同步服务器</span
+        >
         <p>日子慢慢过，<br />你在悄悄长大。</p>
       </div>
     </aside>
@@ -988,8 +993,15 @@ onBeforeUnmount(() => {
           <template #today>
             <FirstRunGuide
               v-if="showFirstRun"
+              :baby="activeProfile"
+              :busy="busy"
               @voice="openVoice"
               @demo="perform(model.loadDemo, '已加载示例，可随时在家庭页清除。')"
+              @profile="
+                (baby) =>
+                  perform(() => model.saveProfile(baby), '宝宝资料已保存。')
+              "
+              @sync="overlay = { kind: 'syncSettings' }"
               @dismiss="dismissGuide"
             />
             <QuickLogCard

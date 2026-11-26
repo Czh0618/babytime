@@ -25,6 +25,7 @@ import { describePersistence, persistenceStatus } from "../lib/persistence";
 import { isIOS, isStandalone, migrationCopy } from "../domain/pwa";
 import type { ThemePreference } from "../domain/night";
 import { setThemePreference, themePreference } from "../lib/theme";
+import { PROJECT_URL } from "../lib/links";
 import type { BabyProfile, FamilyStats } from "../types";
 
 const props = withDefaults(
@@ -113,7 +114,7 @@ const syncLabel = computed(() =>
 const syncDescription = computed(() => {
   const state = syncState.value;
   if (!state.configured)
-    return "默认只存在这台设备。开启后，成长记录会存到你自己的服务器，照片与缩略图也会存到服务器，视频只存本机；家人的设备可以一起看、一起记。";
+    return "默认只存在这台设备。多设备同步需要你或家人自己部署同步服务：开启后，成长记录、照片与缩略图会存到那台服务器，视频只存本机；家人的设备可以一起看、一起记。";
   if (state.running) return "正在同步…";
   if (state.error) return state.error;
   if (!state.enabled) return "已暂停，本机记录照常保存，服务器上的数据保留。";
@@ -577,6 +578,43 @@ function clearData() {
         </div>
       </div>
     </section>
+    <section class="about-section" aria-labelledby="about-heading">
+      <div class="section-heading-row">
+        <div>
+          <p class="eyebrow">开源项目</p>
+          <h2 id="about-heading" class="section-heading">关于与反馈</h2>
+        </div>
+      </div>
+      <div class="about-card surface">
+        <p class="muted">
+          BabyTime
+          免费、开源，没有账号，也不含统计或广告代码。用得不顺手或发现内容有误，欢迎反馈。
+        </p>
+        <div class="about-links">
+          <a
+            class="button button-secondary"
+            :href="PROJECT_URL"
+            target="_blank"
+            rel="noopener noreferrer"
+            >项目主页</a
+          >
+          <a
+            class="button button-secondary"
+            :href="`${PROJECT_URL}/blob/main/docs/PRIVACY.md`"
+            target="_blank"
+            rel="noopener noreferrer"
+            >隐私说明</a
+          >
+          <a
+            class="button button-secondary"
+            :href="`${PROJECT_URL}/issues`"
+            target="_blank"
+            rel="noopener noreferrer"
+            >反馈问题</a
+          >
+        </div>
+      </div>
+    </section>
     <p class="footnote">
       BabyTime
       只帮助保存家庭记忆，不替代照护者，也不用于判断宝宝健康或发育情况。
@@ -699,8 +737,20 @@ function clearData() {
   font-size: var(--font-xs);
 }
 .settings-section,
-.data-section {
+.data-section,
+.about-section {
   margin-top: 30px;
+}
+.about-card {
+  display: grid;
+  gap: 12px;
+  margin-top: 14px;
+  padding: 18px;
+}
+.about-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
 }
 .migration-card {
   display: flex;

@@ -9,6 +9,7 @@ import {
   syncUnavailableReason,
   syncState,
 } from "../lib/sync-service";
+import { PROJECT_URL } from "../lib/links";
 
 const emit = defineEmits<{ close: []; saved: [] }>();
 
@@ -42,6 +43,14 @@ function remove() {
   <ModalDialog title="多设备同步" subtitle="FAMILY SYNC" @close="emit('close')">
     <p class="modal-lead">
       填入部署时打印的家庭密钥，这台设备就会和家人的设备同步成长记录。同步失败不影响本机使用，联网后会自动重试。
+    </p>
+    <p class="modal-lead">
+      家庭密钥在部署这个站点的人手里。如果这个站点不是你或家人部署的，这里开启不了同步：换设备请用「家庭」页的导出备份与从备份恢复，或按<a
+        :href="`${PROJECT_URL}#自己部署`"
+        target="_blank"
+        rel="noopener noreferrer"
+        >部署说明</a
+      >自己部署一份。
     </p>
     <p v-if="unavailable" class="sync-message error" role="status">{{ unavailable }}</p>
 

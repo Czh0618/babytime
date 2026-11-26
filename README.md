@@ -1,10 +1,21 @@
 # BabyTime · 宝宝时光
 
-将已确认设计落地为可运行的移动端 H5，采用 Vue 3、TypeScript、Vite。宽屏显示侧边导航，手机显示底部导航。
+给新手爸妈的照护与成长记录本。喂奶、睡眠、尿布、体温用药，说一句或点一下就记下；填了宝宝生日，会按国家免疫规划和儿保规范排出疫苗与体检日程；照片和成长瞬间按时间留存，可以做成图文回顾。
+
+- **不用注册，没有后台。** 记录默认只保存在你这台设备的浏览器里，可随时导出含原片的备份。
+- **联网的地方都写明了。** 不含统计、广告和第三方脚本；AI 整理和多设备同步默认关闭，要自己填配置才启用。详见[隐私说明](docs/PRIVACY.md)。
+- **只记录和整理，不做诊断。** 疫苗、生长曲线、月龄提示都附官方来源，宝宝的健康问题以医生为准。
+- **免费开源**（MIT）。用得不顺手或发现内容有误，欢迎提 [issue](https://github.com/Czh0618/babytime/issues)。
+
+## 开始使用
+
+BabyTime 是一个手机网页应用（PWA）：用手机浏览器打开站点，填上宝宝昵称和生日就能开始记，「添加到主屏幕」后像普通应用一样全屏使用。想先看看效果，首次打开时点「先看看示例」，示例可以随时在「家庭」页清除。
+
+要让家人的几台手机一起记，需要自己部署一份并开启多设备同步，见下文[自己部署](#自己部署)。只在一台手机上用则不需要服务器，换手机时用「家庭」页的导出备份与从备份恢复搬数据。
 
 ## 本地运行
 
-推荐 Node.js 24 及以上版本；此项目在 Node.js 26.7.0 / npm 11.19.0 下验证。
+技术栈是 Vue 3、TypeScript、Vite，没有其他运行时依赖；宽屏显示侧边导航，手机显示底部导航。推荐 Node.js 24 及以上版本；此项目在 Node.js 26.7.0 / npm 11.19.0 下验证。
 
 ```sh
 npm ci
@@ -19,9 +30,9 @@ npm run build
 npm run preview
 ```
 
-## 部署到 ECS
+## 自己部署
 
-部署脚本从本地构建 `dist/`，通过 SSH 上传到 Ubuntu/Debian ECS，并配置 Nginx。先在项目根目录创建 `.deploy.env`填写 `DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_PUBLIC_IP`、`DEPLOY_DOMAIN`、`DEPLOY_ROOT` 和 `LETSENCRYPT_EMAIL`。
+`dist/` 是纯静态文件，放到任何能提供 HTTPS 的静态托管上都能用（网页录音和多设备同步都要求 HTTPS）。仓库自带的脚本面向 Ubuntu/Debian 云服务器：从本地构建 `dist/`，通过 SSH 上传并配置 Nginx。先把 `.deploy.env.example` 复制为 `.deploy.env`，填写 `DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_PUBLIC_IP`、`DEPLOY_DOMAIN`、`DEPLOY_ROOT` 和 `LETSENCRYPT_EMAIL`。
 
 服务器账号需要 SSH 登录权限和 `sudo` 权限，SSH key 登录体验更好。首次 IP 部署前需在安全组入方向放行 TCP 80；端口可通过 `.deploy.env` 中的 `DEPLOY_HTTP_PORT` 修改，默认值为 80。
 
@@ -99,6 +110,10 @@ scripts/        WS/T 423—2022 表 A.9/A.10 的官方 PDF 提取脚本（`uv ru
 - 多标签页同时修改尚未处理写入冲突，建议一次只打开一个编辑页面。
 - 未在实际 iPhone、Android 设备上完成 HEIC/HEVC、系统存储配额和长时间运行验证。
 - TypeScript 固定在 6.0.3；当前 vue-tsc 使用的编译器入口与 TypeScript 7 不兼容。
+
+## 隐私与许可证
+
+数据存在哪、什么时候联网、怎么删除，见 [docs/PRIVACY.md](docs/PRIVACY.md)。代码以 [MIT 许可证](LICENSE)发布；月龄提示、疫苗程序、生长标准等内容的来源见各数据文件与 `docs/PLAN-P8-cn-standards.md`。
 
 ## 验证
 
