@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, type Component } from "vue";
+import { computed, nextTick, ref, watch, type Component } from "vue";
 import {
   Baby,
   ChartColumn,
@@ -21,6 +21,7 @@ import { describeCare } from "../domain/care-records";
 import { formatTime, localDate } from "../domain/date";
 import { createId } from "../domain/id";
 import { aiErrorMessage } from "../lib/ai-service";
+import type { EditProposal } from "../domain/agent-edit";
 import { askRecords, type AskTurn } from "../lib/ask-records";
 
 const props = defineProps<{
@@ -31,6 +32,8 @@ const props = defineProps<{
   recent?: { id: string } | null;
   /** 直存一批本机规则解析出的草稿；返回是否成功。 */
   save: (drafts: VoiceDraft[], batchId: string) => Promise<boolean>;
+  /** 家长确认后保存一条修改草稿；返回是否成功。 */
+  applyEdit: (proposal: EditProposal) => Promise<boolean>;
 }>();
 const emit = defineEmits<{
   voice: [text?: string];
@@ -66,6 +69,9 @@ interface Message {
   choiceFor?: string;
   failed?: boolean;
   toClassic?: boolean;
+  /** 等家长确认的修改草稿。 */
+  proposal?: EditProposal;
+  edited?: boolean;
 }
 
 const input = ref("");
@@ -115,6 +121,8 @@ const feed = computed<Message[]>(() => {
 
 const scrollToEnd = () =>
   nextTick(() => log.value?.lastElementChild?.scrollIntoView({ block: "end", behavior: "smooth" }));
+// 「正在看记录…」消失后页面会变矮，回答落定时再滚一次，确认按钮才不会被输入栏挡住。
+watch(busy, scrollToEnd, { flush: "post" });
 
 function push(message: Omit<Message, "id">) {
   const id = createId();
@@ -123,7 +131,7 @@ function push(message: Omit<Message, "id">) {
   return id;
 }
 
-async function ask(text: string) {
+async function ask(text: string, edit = false) {
   busy.value = true;
   try {
     const result = await askRecords(text, {
@@ -131,12 +139,14 @@ async function ask(text: string) {
       ageMonths: props.ageMonths,
       babyName: props.babyName,
       history: turns,
+      edit,
     });
     if (result.usedAi || result.local) turns.push({ question: text, answer: result.text });
     push({
       from: "agent",
       text: result.text,
       cards: result.cards.map((card) => ("entry" in card ? entryCard(card.entry, card.summary) : card)),
+      proposal: result.proposal,
       note: result.local
         ? "本机直接算的，没有调用模型。"
         : !result.usedAi
@@ -176,22 +186,50 @@ async function record(text: string, drafts: VoiceDraft[]) {
 function undo(message: Message) {
   emit("undo", props.recent!.id);
   lastSaved.value = undefined;
-  message.text = "已撤销，没有保存。";
+  message.text = message.edited ? "已撤销这次修改。" : "已撤销，没有保存。";
   message.cards = undefined;
+}
+
+async function confirmEdit(message: Message) {
+  const proposal = message.proposal!;
+  busy.value = true;
+  try {
+    if (!(await props.applyEdit(proposal))) {
+      push({ from: "agent", text: "这次没能保存修改，请再试一次。", failed: true });
+      return;
+    }
+    message.proposal = undefined;
+    message.edited = true;
+    message.text = "已修改";
+    message.note = undefined;
+    message.cards = [careCard(proposal.draft.care!, proposal.draft.capturedAt)];
+    lastSaved.value = message.id;
+  } finally {
+    busy.value = false;
+  }
+}
+
+function cancelEdit(message: Message) {
+  message.proposal = undefined;
+  message.text = "已取消，没有修改。";
+  message.note = undefined;
 }
 
 async function submit() {
   const text = input.value.trim();
   if (!text || busy.value) return;
   input.value = "";
+  // 一次只留一个修改草稿：说了新的话，之前没确认的就作废。
+  messages.value.filter((message) => message.proposal).forEach(cancelEdit);
   push({ from: "parent", text });
   const intent = classifyHomeInput(text);
   if (intent.kind === "ask") await ask(text);
   else if (intent.kind === "record") await record(text, intent.drafts);
-  else if (intent.kind === "edit" || intent.kind === "remove")
+  else if (intent.kind === "edit") await ask(text, true);
+  else if (intent.kind === "remove")
     push({
       from: "agent",
-      text: "现在还不能用对话修改或删除记录。今天的记录点上面的卡片就能改，更早的在经典模式的时间轴里。",
+      text: "不能用对话删除记录。今天的记录点上面的卡片，在详情里删除；更早的在经典模式的时间轴里。",
       toClassic: true,
     });
   else push({ from: "agent", text: "这句是要记下来，还是想问记录？", choiceFor: text });
@@ -239,6 +277,16 @@ function choose(message: Message, action: "record" | "ask") {
           </li>
         </ul>
         <small v-if="message.note">{{ message.note }}</small>
+        <dl v-if="message.proposal" class="agent-diff">
+          <dt>原来</dt>
+          <dd>{{ message.proposal.before }}</dd>
+          <dt>改为</dt>
+          <dd>{{ message.proposal.after }}</dd>
+        </dl>
+        <div v-if="message.proposal" class="agent-actions">
+          <button class="button button-primary small" type="button" :disabled="busy" @click="confirmEdit(message)">确认修改</button>
+          <button class="button button-secondary small" type="button" :disabled="busy" @click="cancelEdit(message)">取消</button>
+        </div>
         <div v-if="message.choiceFor" class="agent-actions">
           <button class="button button-secondary small" type="button" @click="choose(message, 'record')">记下来</button>
           <button class="button button-secondary small" type="button" @click="choose(message, 'ask')">问一问</button>
@@ -371,6 +419,25 @@ button.agent-card {
 .agent-card[data-care="diaper"] { background: var(--care-diaper-bg); color: var(--care-diaper-ink); }
 .agent-card[data-care="temperature"] { background: var(--care-temperature-bg); color: var(--care-temperature-ink); }
 .agent-card[data-care="medicine"] { background: var(--care-medicine-bg); color: var(--care-medicine-ink); }
+.agent-diff {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 10px;
+  margin: 8px 0 0;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--tint);
+}
+.agent-diff dt {
+  color: var(--muted);
+}
+.agent-diff dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.agent-diff dd:last-child {
+  font-weight: 600;
+}
 .agent-actions {
   display: flex;
   gap: 8px;

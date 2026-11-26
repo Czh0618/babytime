@@ -7,6 +7,7 @@ import {
   type ChatMessage,
 } from "../domain/agent.ts";
 import { answerLocally } from "../domain/agent-local.ts";
+import { EDIT_TOOL, proposeEdit, type EditProposal } from "../domain/agent-edit.ts";
 import { AGENT_TOOLS, executeAgentTool, type AgentRef } from "../domain/agent-tools.ts";
 import {
   MEDICAL_REPLY,
@@ -38,14 +39,25 @@ export interface AskResult {
   looked: string[];
   /** 模型不支持工具调用，退回了只发按天汇总的单轮问答。 */
   degraded: boolean;
+  /** 模型提出的修改草稿；家长确认前什么都没改。 */
+  proposal?: EditProposal;
 }
+
+export const CONFIRM_EDIT = "要这样改吗？确认后才会保存。";
 
 const MAX_HISTORY_TURNS = 6;
 
 /** 「问问记录」与助手首页共用：医疗问题不调用模型，其余走带只读工具的 agent。 */
 export async function askRecords(
   question: string,
-  context: { entries: GrowthEntry[]; ageMonths?: number; babyName?: string; history?: AskTurn[] },
+  context: {
+    entries: GrowthEntry[];
+    ageMonths?: number;
+    babyName?: string;
+    history?: AskTurn[];
+    /** 这句话是要改记录：开放 propose_edit，不走本机直答。 */
+    edit?: boolean;
+  },
   signal?: AbortSignal,
 ): Promise<AskResult> {
   const text = question.trim().slice(0, 200).replace(/[\r\n]+/g, " ");
@@ -53,9 +65,10 @@ export async function askRecords(
     return { text: MEDICAL_REPLY, cards: [], usedAi: false, local: false, looked: [], degraded: false };
   const now = new Date();
   const mask = (value: string) => maskBabyName(value, context.babyName);
-  const local = answerLocally(mask(text), context.entries, now);
+  const local = context.edit ? undefined : answerLocally(mask(text), context.entries, now);
   if (local) return { ...local, usedAi: false, local: true, looked: [], degraded: false };
   const refs = new Map<string, AgentRef>();
+  const edits: EditProposal[] = [];
   let seen = "";
   const numbers = (value: string) => (value.match(/\d+(?:\.\d+)?/g) ?? []).map(Number);
   const said = (card: AskResult["cards"][number]) =>
@@ -63,6 +76,8 @@ export async function askRecords(
       ? `${card.entry.capturedAt.slice(5, 16).replace("T", " ")} ${card.summary ?? describeCare(card.entry.care!)}`
       : [card.title, card.detail].filter(Boolean).join(" ");
   const finish = (raw: string, looked: string[], degraded: boolean): AskResult => {
+    if (edits[0])
+      return { text: CONFIRM_EDIT, cards: [], usedAi: true, local: false, looked, degraded, proposal: edits[0] };
     const reply = parseAgentReply(raw);
     const known = new Set(numbers(seen));
     const cards: AskResult["cards"] = [];
@@ -91,7 +106,7 @@ export async function askRecords(
     };
   };
   const messages: ChatMessage[] = [
-    { role: "system", content: buildAgentSystemPrompt(now) },
+    { role: "system", content: buildAgentSystemPrompt(now, context.edit) },
     ...(context.history ?? []).slice(-MAX_HISTORY_TURNS).flatMap((turn): ChatMessage[] => [
       { role: "user", content: mask(turn.question) },
       { role: "assistant", content: mask(turn.answer) },
@@ -101,11 +116,14 @@ export async function askRecords(
   try {
     const { text: raw, looked } = await runAgent({
       chat: (next, tools) => aiChatMessages(next, { tools, signal }),
-      tools: AGENT_TOOLS,
+      tools: context.edit ? [...AGENT_TOOLS, EDIT_TOOL] : AGENT_TOOLS,
       execute: (name, args) => {
-        const outcome = executeAgentTool(name, args, {
-          entries: context.entries, now, ageMonths: context.ageMonths, refs,
-        });
+        const outcome =
+          context.edit && name === EDIT_TOOL.function.name
+            ? proposeEdit(args, { refs, edits, now })
+            : executeAgentTool(name, args, {
+                entries: context.entries, now, ageMonths: context.ageMonths, refs,
+              });
         seen += outcome.result;
         return outcome;
       },
@@ -114,7 +132,8 @@ export async function askRecords(
     return finish(raw, looked, false);
   } catch (error) {
     // 不认识 tools 参数的模型服务回 400 或 422，退回只发聚合的单轮问答；404、非 JSON 等重试也没用，直接报错。
-    if (!(error instanceof AIServiceError) || (error.status !== 400 && error.status !== 422)) throw error;
+    if (context.edit || !(error instanceof AIServiceError) || (error.status !== 400 && error.status !== 422))
+      throw error;
     const digest = buildStatsDigest(aggregateByDay(context.entries, 30), {
       ageMonths: context.ageMonths,
       night: nightSummary(context.entries, deriveSleepSegments(context.entries), now),

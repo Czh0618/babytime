@@ -24,6 +24,8 @@ export interface ToolOutcome {
   result: string;
   /** 给家长看的一句话：这次查了什么。 */
   summary: string;
+  /** 这一步已经得到要交给界面的结果，不必再问模型。 */
+  final?: boolean;
   /** 参数不对或查不了：result 里是给模型看的错误说明。 */
   failed?: boolean;
 }
@@ -58,6 +60,7 @@ export async function runAgent(options: {
       }
       const outcome = options.execute(call.function.name, args);
       if (outcome.summary) looked.add(outcome.summary);
+      if (outcome.final) return { text: "", looked: [...looked] };
       messages.push({ role: "tool", tool_call_id: call.id, content: outcome.result });
     }
   }

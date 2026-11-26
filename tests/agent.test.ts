@@ -13,8 +13,9 @@ import {
   executeAgentTool,
   type AgentRef,
 } from "../src/domain/agent-tools.ts";
+import { EDIT_TOOL, proposeEdit, type EditProposal } from "../src/domain/agent-edit.ts";
 import { answerLocally } from "../src/domain/agent-local.ts";
-import { askRecords } from "../src/lib/ask-records.ts";
+import { CONFIRM_EDIT, askRecords } from "../src/lib/ask-records.ts";
 import { refreshAIStatus } from "../src/lib/ai-service.ts";
 import type { GrowthEntry } from "../src/types.ts";
 
@@ -286,6 +287,79 @@ test("askRecords：ref 卡片指回本机记录，数字对不上或带医疗判
   assert.equal((await askRecords("昨天喂奶几点", { entries })).text, "11-24 20:00 120 ml");
   useAI([toolCall, reply({ content: "记录里还看不出来。" })]);
   assert.equal((await askRecords("上个月喂奶几点", { entries })).text, "记录里还看不出来。");
+});
+
+test("propose_edit：只出草稿不改记录；没查过的 ref、越界值、白名单外字段、第二条草稿都被拒", () => {
+  const before = JSON.stringify(entries);
+  const setup = () => {
+    const edits: EditProposal[] = [];
+    const tools = { ...context, refs: new Map<string, AgentRef>(), edits };
+    executeAgentTool("query_records", { kind: "feeding", limit: 1 }, tools);
+    executeAgentTool("query_records", { kind: "diaper", limit: 1 }, tools);
+    return { edits, propose: (ref: string, fields: unknown) => proposeEdit({ ref, fields }, tools) };
+  };
+  const { edits, propose } = setup();
+  assert.match(propose("r9", { amountMl: 120 }).result, /没有这个 ref/);
+  assert.match(propose("r1", { amountMl: 999 }).result, /400 ml 以内/);
+  assert.match(propose("r1", { amountMl: "120" }).result, /需要是数字/);
+  assert.match(propose("r2", { diaper: "soaked" }).result, /只能是 wet、dirty/);
+  assert.match(propose("r1", { at: "2026-11-26T08:00" }).result, /不能晚于现在/);
+  assert.match(propose("r1", { note: "改备注", title: "改标题", sourceText: "x", diaper: "dirty" }).result, /没有区别/);
+  assert.equal(edits.length, 0);
+  const ok = propose("r1", { amountMl: 120, at: "2026-11-25T09:30", note: "夹带的备注" });
+  assert.deepEqual(JSON.parse(ok.result), { ok: true });
+  assert.equal(ok.final, true);
+  assert.equal(edits[0]!.before, "11-25 09:00 配方奶 90 ml");
+  assert.equal(edits[0]!.after, "11-25 09:30 配方奶 120 ml");
+  assert.equal(edits[0]!.draft.note, "奶奶说的悄悄话");
+  assert.equal(edits[0]!.previous.care!.amountMl, 90);
+  assert.match(propose("r2", { diaper: "dirty" }).result, /一次只能提一条/);
+  assert.equal(JSON.stringify(entries), before);
+  assert.equal(setup().propose("r2", { diaper: "dirty" }).final, true);
+  assert.match(executeAgentTool("propose_edit", { ref: "r1", fields: { amountMl: 120 } }, { ...context, refs: new Map() }).result, /没有这个工具/);
+});
+
+test("propose_edit：睡眠改时长时连同状态一起改，改回睡着时清掉时长", () => {
+  const sleeps = [
+    entry("s1", "2026-11-25T13:00", { kind: "sleep", sleepState: "asleep", sourceText: "睡了" }),
+    entry("s2", "2026-11-25T13:50", { kind: "sleep", sleepState: "awake", sourceText: "醒了" }),
+  ];
+  const run = (list: GrowthEntry[], fields: unknown) => {
+    const edits: EditProposal[] = [];
+    const tools = { entries: list, now, refs: new Map<string, AgentRef>(), edits };
+    executeAgentTool("query_records", { kind: "sleep", limit: 1 }, tools);
+    proposeEdit({ ref: "r1", fields }, tools);
+    return edits[0]!;
+  };
+  const longer = run(sleeps, { durationMinutes: 60 });
+  assert.equal(longer.entry.id, "s1");
+  assert.deepEqual(
+    [longer.draft.care!.sleepState, longer.draft.care!.durationMinutes, longer.after],
+    ["duration", 60, "11-25 13:00 60 分钟"],
+  );
+  const fixed = [entry("s3", "2026-11-25T13:00", { kind: "sleep", sleepState: "duration", durationMinutes: 45, sourceText: "补记" })];
+  const back = run(fixed, { sleepState: "asleep" });
+  assert.equal(back.draft.care!.durationMinutes, undefined);
+  assert.equal(back.after, "11-25 13:00 睡着了");
+});
+
+test("askRecords：修改模式多给 propose_edit，提出草稿后不再问模型，回答固定为确认提示", async () => {
+  const bodies = useAI([
+    reply({ content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "query_records", arguments: '{"kind":"feeding","limit":1}' } }] }),
+    reply({ content: null, tool_calls: [{ id: "c2", type: "function", function: { name: "propose_edit", arguments: '{"ref":"r1","fields":{"amountMl":120}}' } }] }),
+    reply({ content: "已经帮你改好了。" }),
+  ]);
+  const result = await askRecords("把刚才那次奶量改成120", { entries, edit: true });
+  assert.equal(bodies.length, 2);
+  assert.deepEqual((bodies[0]!.tools as Array<{ function: { name: string } }>).map((tool) => tool.function.name), ["query_records", "daily_stats", EDIT_TOOL.function.name]);
+  assert.match(JSON.stringify(bodies[0]!.messages), /propose_edit/);
+  assert.equal(result.text, CONFIRM_EDIT);
+  assert.equal(result.proposal!.after, "11-25 09:00 配方奶 120 ml");
+  assert.equal(entries[0]!.care!.amountMl, 90);
+  const plain = useAI([reply({ content: "记录里还看不出来。" })]);
+  assert.equal((await askRecords("这周喂了几次", { entries })).proposal, undefined);
+  assert.equal((plain[0]!.tools as unknown[]).length, 2);
+  assert.doesNotMatch(JSON.stringify(plain[0]!.messages), /propose_edit/);
 });
 
 test("answerLocally：固定问法本机直答，带别的条件的不接", () => {
