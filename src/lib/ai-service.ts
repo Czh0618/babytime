@@ -1,4 +1,5 @@
 import { ref } from "vue";
+import type { ChatMessage, ChatReply, ChatTool, ChatToolCall } from "../domain/agent.ts";
 
 /**
  * AI 服务层：可插拔的 OpenAI 兼容 Chat Completions 通道。
@@ -40,10 +41,13 @@ export type AIErrorCode =
 
 export class AIServiceError extends Error {
   readonly code: AIErrorCode;
-  constructor(code: AIErrorCode, message: string) {
+  /** 模型服务返回的 HTTP 状态码；网络错误、超时等没有。 */
+  readonly status?: number;
+  constructor(code: AIErrorCode, message: string, status?: number) {
     super(message);
     this.name = "AIServiceError";
     this.code = code;
+    this.status = status;
   }
 }
 
@@ -155,7 +159,7 @@ export function aiAvailable(): boolean {
 }
 
 interface ChatCompletionResponse {
-  choices?: Array<{ message?: { content?: unknown } }>;
+  choices?: Array<{ message?: { content?: unknown; tool_calls?: unknown } }>;
 }
 
 /** 一次单轮文本对话；system 永远是第一条消息。 */
@@ -166,8 +170,26 @@ export async function aiChat(
   /** 供「测试连接」使用：临时配置不落盘，也不受暂停开关影响。 */
   override?: AIConfig,
 ): Promise<string> {
+  const { content } = await aiChatMessages(
+    [
+      { role: "system", content: system },
+      { role: "user", content: user },
+    ],
+    { signal, override },
+  );
+  if (!content.trim())
+    throw new AIServiceError("bad-response", "模型没有返回文字内容，请重试。");
+  return content;
+}
+
+/** 多轮消息 + 可选工具（OpenAI 兼容的 tools / tool_calls）。 */
+export async function aiChatMessages(
+  messages: ChatMessage[],
+  options: { tools?: ChatTool[]; signal?: AbortSignal; override?: AIConfig } = {},
+): Promise<ChatReply> {
+  const { tools, signal, override } = options;
   const config = override ?? readAIConfig();
-  if (!config) throw new AIServiceError("not-configured", "还没有配置 AI 服务。");
+  if (!config) throw new AIServiceError("not-configured", "还没有配置 AI 服务，先在「家庭 → AI 辅助整理」里设置。");
   if (!override && !config.enabled)
     throw new AIServiceError("disabled", "AI 服务已暂停。");
   const error = describeAIConfig(config);
@@ -193,10 +215,8 @@ export async function aiChat(
       },
       body: JSON.stringify({
         model: config.model,
-        messages: [
-          { role: "system", content: system },
-          { role: "user", content: user },
-        ],
+        messages,
+        ...(tools?.length ? { tools } : {}),
         stream: false,
         temperature: 0.3,
       }),
@@ -226,6 +246,7 @@ export async function aiChat(
     throw new AIServiceError(
       "bad-response",
       `模型服务返回了 ${response.status}，请检查地址和模型名称。`,
+      response.status,
     );
   }
 
@@ -235,10 +256,16 @@ export async function aiChat(
   } catch {
     throw new AIServiceError("bad-response", "模型服务返回的内容不是 JSON。");
   }
-  const content = data.choices?.[0]?.message?.content;
-  if (typeof content !== "string" || !content.trim())
+  const message = data.choices?.[0]?.message;
+  const content = typeof message?.content === "string" ? message.content : "";
+  const toolCalls = Array.isArray(message?.tool_calls)
+    ? (message.tool_calls as ChatToolCall[]).filter(
+        (call) => typeof call?.id === "string" && typeof call.function?.name === "string",
+      )
+    : [];
+  if (!content.trim() && !toolCalls.length)
     throw new AIServiceError("bad-response", "模型没有返回文字内容，请重试。");
-  return content;
+  return { content, toolCalls };
 }
 
 /** 把任意异常转成给用户看的一句话，不外泄密钥或后端细节。 */
