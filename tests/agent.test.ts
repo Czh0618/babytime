@@ -2,6 +2,7 @@ import { test, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import {
   AGENT_GAVE_UP,
+  classifyHomeInput,
   parseAgentReply,
   runAgent,
   type ChatReply,
@@ -12,6 +13,7 @@ import {
   executeAgentTool,
   type AgentRef,
 } from "../src/domain/agent-tools.ts";
+import { answerLocally } from "../src/domain/agent-local.ts";
 import { askRecords } from "../src/lib/ask-records.ts";
 import { refreshAIStatus } from "../src/lib/ai-service.ts";
 import type { GrowthEntry } from "../src/types.ts";
@@ -134,6 +136,27 @@ test("runAgent：参数不是合法 JSON 时按空参数执行；一直要工具
   assert.equal(seen.length, 4);
   assert.deepEqual(offered, [2, 2, 2, 0]);
   assert.deepEqual(result.looked, []);
+});
+
+test("首页输入分流：提问、记录、修改、说不清各走各的", () => {
+  const kind = (text: string) => classifyHomeInput(text, now).kind;
+  for (const text of [
+    "上次喂奶几点", "上次换尿布是什么时候", "今天喝了多少", "这周喂了几次", "最近睡得怎么样",
+    "昨晚睡了多久", "今天换尿布了吗", "上周三喝了多少奶？", "最近一次体重是多少", "今天有没有换过尿布",
+  ]) assert.equal(kind(text), "ask", text);
+  for (const text of [
+    "刚喝了90奶粉", "下午三点喝了120毫升奶", "换了尿布", "拉了便便换了尿布", "宝宝睡着了",
+    "宝宝醒了", "亲喂左边15分钟", "吸奶120毫升", "体重7.2公斤", "体温38度5",
+  ]) assert.equal(kind(text), "record", text);
+  for (const text of ["删掉上一条", "撤销刚才的", "把刚才那次删了"]) assert.equal(kind(text), "remove", text);
+  for (const text of [
+    "把刚才那次奶量改成120", "刚才那次尿布其实是脏的",
+    "刚才奶量写错了，是120", "不是90是120", "刚才那顿记错了应该是母乳", "刚才那次再加30",
+  ]) assert.equal(kind(text), "edit", text);
+  assert.equal(kind("刚才那次喝了多少"), "ask");
+  for (const text of ["发烧了要不要紧", "这样正常吗"]) assert.equal(kind(text), "ask", text);
+  for (const text of ["今天天气真好", "奶奶来了", "你好", "谢谢"])
+    assert.equal(kind(text), "unclear", text);
 });
 
 test("parseAgentReply：ref 与 stat 开头的行是卡片，其余是文字，最多 6 张", () => {
@@ -263,6 +286,39 @@ test("askRecords：ref 卡片指回本机记录，数字对不上或带医疗判
   assert.equal((await askRecords("昨天喂奶几点", { entries })).text, "11-24 20:00 120 ml");
   useAI([toolCall, reply({ content: "记录里还看不出来。" })]);
   assert.equal((await askRecords("上个月喂奶几点", { entries })).text, "记录里还看不出来。");
+});
+
+test("answerLocally：固定问法本机直答，带别的条件的不接", () => {
+  const sleeping = [...entries, entry("s", "2026-11-25T14:55", { kind: "sleep", sleepState: "asleep", sourceText: "睡了" })];
+  const answer = (question: string, list = entries) => answerLocally(question, list, now);
+  assert.deepEqual(answer("上次喂奶几点？"), {
+    text: "上次喂奶是 09:00（配方奶 90 ml），距现在 6 小时 30 分。", cards: [{ entry: entries[0] }],
+  });
+  assert.equal(answer("宝宝上次换尿布是什么时候")!.text, "上次换尿布是 14:20（尿湿），距现在 1 小时 10 分。");
+  assert.deepEqual(answer("这一觉睡了多久", sleeping), {
+    text: "这一觉从 14:55 开始，已经睡了 35 分钟。",
+    cards: [{ entry: sleeping.at(-1), summary: "还在睡 · 已睡 35 分钟" }],
+  });
+  assert.equal(answer("睡了多久了")!.text, "还没有睡眠记录。");
+  assert.deepEqual(answer("今天喝了多少"), {
+    text: "今天记了 1 次喂奶，写了奶量的合计 90 ml。", cards: [{ kind: "stat", title: "今日奶量", detail: "90 ml" }],
+  });
+  assert.equal(answer("今天喂了几次")!.text, "今天记了 1 次喂奶。");
+  assert.equal(answer("今天换了几次尿布")!.text, "今天记了 1 次换尿布。");
+  assert.equal(answer("上次喂奶几点", [])!.text, "还没有喂奶记录。");
+  assert.equal(answer("今天喝了多少", [])!.text, "今天还没有喂奶记录。");
+  for (const question of ["昨晚睡了多久", "昨天喝了多少", "上次喂奶喝了多少", "这周喂了几次", "今天换了几次尿布，分别几点", "最近一次体重"])
+    assert.equal(answer(question), undefined, question);
+});
+
+test("askRecords：固定问法不发请求，没配 AI 也能答", async () => {
+  const bodies = useAI([]);
+  const result = await askRecords("小满上次喂奶几点", { entries, babyName: "小满" });
+  assert.equal(bodies.length, 0);
+  assert.equal(result.local, true);
+  assert.equal(result.usedAi, false);
+  assert.equal(result.cards.length, 1);
+  assert.match(result.text, /^上次喂奶是 /);
 });
 
 test("askRecords：提问与历史里的宝宝姓名发出前替换成「宝宝」", async () => {

@@ -27,6 +27,8 @@ const props = defineProps<{
   media: MediaAsset[];
   pendingCount: number;
   night?: boolean;
+  /** 助手模式：只留今天区域，不显示待整理提示与时间轴。 */
+  minimal?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -145,6 +147,7 @@ function toggleDay(date: string) {
       <p class="memory-caption">为平常日子，留一点位置。</p>
     </section>
 
+    <template v-if="!minimal">
     <div v-if="pendingCount > 0" class="review-banner" role="status">
       <div class="review-banner-icon">
         <Sparkles :size="19" aria-hidden="true" />
@@ -319,6 +322,7 @@ function toggleDay(date: string) {
         先看看示例
       </button>
     </div>
+    </template>
   </section>
 </template>
 

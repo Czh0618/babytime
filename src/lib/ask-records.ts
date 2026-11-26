@@ -6,6 +6,7 @@ import {
   type AgentCard,
   type ChatMessage,
 } from "../domain/agent.ts";
+import { answerLocally } from "../domain/agent-local.ts";
 import { AGENT_TOOLS, executeAgentTool, type AgentRef } from "../domain/agent-tools.ts";
 import {
   MEDICAL_REPLY,
@@ -31,6 +32,8 @@ export interface AskResult {
   /** 模型点名展示的记录与合计；文字部分本身是完整回答。 */
   cards: Array<AgentCard | AgentRef>;
   usedAi: boolean;
+  /** 本机规则直接算出来的回答，没有调用模型。 */
+  local: boolean;
   /** 这次查了哪些记录，给家长看发出去的范围。 */
   looked: string[];
   /** 模型不支持工具调用，退回了只发按天汇总的单轮问答。 */
@@ -47,9 +50,11 @@ export async function askRecords(
 ): Promise<AskResult> {
   const text = question.trim().slice(0, 200).replace(/[\r\n]+/g, " ");
   if (isMedicalQuestion(text))
-    return { text: MEDICAL_REPLY, cards: [], usedAi: false, looked: [], degraded: false };
+    return { text: MEDICAL_REPLY, cards: [], usedAi: false, local: false, looked: [], degraded: false };
   const now = new Date();
   const mask = (value: string) => maskBabyName(value, context.babyName);
+  const local = answerLocally(mask(text), context.entries, now);
+  if (local) return { ...local, usedAi: false, local: true, looked: [], degraded: false };
   const refs = new Map<string, AgentRef>();
   let seen = "";
   const numbers = (value: string) => (value.match(/\d+(?:\.\d+)?/g) ?? []).map(Number);
@@ -80,6 +85,7 @@ export async function askRecords(
       text: (contradicts ? "" : text) || (cited.length ? cited : cards).map(said).join("；") || AGENT_GAVE_UP,
       cards,
       usedAi: true,
+      local: false,
       looked,
       degraded,
     };

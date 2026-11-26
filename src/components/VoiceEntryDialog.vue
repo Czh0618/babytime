@@ -44,14 +44,14 @@ import {
   aiStatus,
 } from "../lib/ai-service";
 
-const props = defineProps<{ busy: boolean; error?: string }>();
+const props = defineProps<{ busy: boolean; error?: string; initialText?: string }>();
 const emit = defineEmits<{
   close: [];
   save: [drafts: VoiceDraft[], batchId: string, direct?: boolean];
 }>();
 
 const batchId = createId();
-const transcript = ref("");
+const transcript = ref(props.initialText ?? "");
 const interim = ref("");
 const parsedSource = ref("");
 const drafts = ref<VoiceDraft[]>([]);

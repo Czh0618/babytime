@@ -37,7 +37,9 @@ async function ask() {
       babyName: props.baby.name,
     });
     answer.value = result.text;
-    note.value = !result.usedAi
+    note.value = result.local
+      ? "本机直接算的，没有调用模型。"
+      : !result.usedAi
       ? "固定回复，没有调用模型。"
       : `${result.looked.join("；") || "没有查记录"}${result.degraded ? "（当前模型不支持查逐条记录，只发了按天汇总）" : ""}。结果不保存。`;
   } catch (cause) {

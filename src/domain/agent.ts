@@ -1,4 +1,5 @@
-import type { CareKind } from "./care-types.ts";
+import type { CareKind, VoiceDraft } from "./care-types.ts";
+import { parseVoiceTranscript } from "./voice-parser.ts";
 
 export interface ChatToolCall {
   id: string;
@@ -88,4 +89,33 @@ export function parseAgentReply(raw: string): { text: string; blocks: ReplyBlock
     else rest.push(line);
   }
   return { text: rest.join("\n").trim(), blocks: blocks.slice(0, MAX_CARDS) };
+}
+
+const QUESTION =
+  /[?？吗呢]$|几点|几次|几回|多少|多久|多长|什么时候|啥时候|怎么样|如何|有没有|是不是|要不要|能不能|正常/;
+const REMOVE = /删掉|删除|删了|撤销/;
+const EDIT = /改成|改为|改一下|改到|写错|记错|其实是|应该是|不是.+是/;
+const ABOUT_LAST = /刚才那[次条顿]/;
+
+export type HomeIntent =
+  | { kind: "ask" }
+  | { kind: "edit" }
+  | { kind: "remove" }
+  | { kind: "record"; drafts: VoiceDraft[] }
+  | { kind: "unclear"; drafts: VoiceDraft[] };
+
+/**
+ * 首页输入分流，只用本机规则，不为分流调用模型。纠错口语先于一切判断，绝不当成新记录直存。
+ * shortcut: 关键词级判断会漏判，漏掉的落到 unclear 由家长二选一；误判率高了再换成模型分类。
+ */
+export function classifyHomeInput(text: string, now = new Date()): HomeIntent {
+  const source = text.trim();
+  if (REMOVE.test(source)) return { kind: "remove" };
+  if (EDIT.test(source)) return { kind: "edit" };
+  if (QUESTION.test(source)) return { kind: "ask" };
+  if (ABOUT_LAST.test(source)) return { kind: "edit" };
+  const drafts = parseVoiceTranscript(source, now);
+  return drafts.some((draft) => draft.kind !== "note")
+    ? { kind: "record", drafts }
+    : { kind: "unclear", drafts };
 }
