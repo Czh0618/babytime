@@ -17,6 +17,7 @@
 
 - 健康页折叠（2026-11-11）：新增 `tests/health-fold.test.ts` 3 项（默认收起且不持久化、九张卡与概要齐全、子组件 embedded 与功能入口不丢）；**319 项测试**、`vue-tsc --noEmit`、`vite build` 全通过。
 - 产品化（2026-11-17）：新增 `tests/productize.test.ts` 5 项（联网出口只有 `ai-service` / `sync-service` / `media-sync` 三处且都写进 `docs/PRIVACY.md`、页面与样式无第三方脚本字体、首次欢迎文案与建档校验、应用内链接对应的 README 锚点 / 隐私说明 / LICENSE 存在、`.deploy.env.example` 覆盖 `deploy.sh` 读取的 8 个配置项）；临时在 `src/lib` 加一处 `fetch` 后该测试按预期失败、移除后恢复。**353 项测试**、`vue-tsc --noEmit`、`vite build` 全通过。
+- P10 agent 化合并（2026-11-26）：合并产品化与 P10 后 **385 项测试**（P10 新增 380 项 + 产品化 5 项）、`vue-tsc --noEmit`、`vite build` 全通过；合并时同步了 `docs/PRIVACY.md` 的 MCP 一节、`.deploy.env.example` 的 `DEPLOY_MCP` 和 `tests/productize.test.ts` 的配置项计数（8 → 9）。P10 的浏览器实测、真实模型实测与只读 MCP 端点的官方 SDK / Inspector 本机连通记录见 `docs/PLAN-P10-agent.md`「结果记录」。未在真实服务器部署，未推送。
 
 ## 尚未完成的外部验证
 

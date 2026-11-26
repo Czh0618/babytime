@@ -53,5 +53,5 @@ test(".deploy.env.example 覆盖部署脚本读取的全部配置项", () => {
   for (const internal of ["DEPLOY_SETTINGS", "DEPLOY_MODE"]) keys.delete(internal);
   const example = read(".deploy.env.example");
   for (const key of keys) assert.match(example, new RegExp(`^${key}=`, "m"), key);
-  assert.equal(keys.size, 8);
+  assert.equal(keys.size, 9);
 });
