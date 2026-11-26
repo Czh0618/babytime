@@ -49,11 +49,23 @@ ip-https 部署后，80 端口只保留证书自动续期的验证路径，其�
 
 ### 多设备同步（可选）
 
-在 `.deploy.env` 加 `DEPLOY_SYNC=1` 后用 `ip-https` 或 `domain` 模式部署，会在服务器上安装 `babytime-sync`（`server/sync.ts`，只用 Node 标准库，需要服务器 Node.js ≥ 22.18）：systemd 服务只监听 `127.0.0.1:8787`，Nginx 只在 443 上把 `/sync/` 反代过去，数据在 `/var/lib/babytime/sync.db`。首次安装会在终端打印一次家庭密钥（保存在服务器 `/etc/babytime-sync.env`，仅 root 可读），请存进密码管理器，再到每台设备“家庭”页的“多设备同步”里填入。设计、冲突规则与回滚见 `docs/SYNC.md`。
+在 `.deploy.env` 加 `DEPLOY_SYNC=1` 后用 `ip-https` 或 `domain` 模式部署，会在服务器上安装 `babytime-sync`（`server/sync.ts` 和它用到的几个源码文件，只用 Node 标准库、不打包，需要服务器 Node.js ≥ 22.18）：systemd 服务只监听 `127.0.0.1:8787`，Nginx 只在 443 上把 `/sync/` 反代过去，数据在 `/var/lib/babytime/sync.db`。首次安装会在终端打印一次家庭密钥（保存在服务器 `/etc/babytime-sync.env`，仅 root 可读），请存进密码管理器，再到每台设备“家庭”页的“多设备同步”里填入。设计、冲突规则与回滚见 `docs/SYNC.md`。
 
 - 关闭同步：家庭页取消“开启同步”或清除密钥，本机与服务器数据都不动。
 - 历史照片补传：开启同步后，这台设备上**已经存在**的照片（包括升级到 P7.2 之前导入的）会在下一次同步自动排进上传队列，一张一张补传，不需要重新导入；上次中途失败、或当初解不出预览而没有缩略图的照片，下一轮会单独补传缩略图，家人设备才看得到网格预览。视频始终不上传；单张超过 20 MB 的照片服务器不接收，家庭页会显示这类照片的数量，它们只留在本机。
 - 卸载服务：`sudo systemctl disable --now babytime-sync && sudo rm /etc/systemd/system/babytime-sync.service`，去掉 `DEPLOY_SYNC` 后重新部署即可移除 `/sync/` 反代；`/var/lib/babytime/sync.db` 可按需删除。
+
+### 让自己的 AI 助手读记录（可选，默认关闭）
+
+同步服务可以再开一个只读的 MCP 端点 `https://<你的地址>/sync/mcp`，让你自己的 AI 助手查喂奶、睡眠、尿布和测量记录。设计与取舍见 `docs/PLAN-P10-agent.md` 的 P10.3。
+
+- 开启：`.deploy.env` 里在 `DEPLOY_SYNC=1` 之外再加 `DEPLOY_MCP=1`，重新部署。终端会打印一次**只读令牌**，它和家庭密钥是两回事，存在服务器 `/etc/babytime-sync.env` 的 `BABYTIME_MCP_TOKEN` 一行。这次部署还会把同步服务的安装目录换成带子目录的结构，结束时看到 `Sync service: healthy` 才算成功。
+- 接入：在助手里添加上面的地址，并让它每次请求带上请求头 `Authorization: Bearer <只读令牌>`。以 Claude Code 为例：`claude mcp add --transport http babytime https://<你的地址>/sync/mcp --header "Authorization: Bearer <只读令牌>"`。
+- 哪些助手能接：协议是通用的（MCP 2026-07-28 版和更早的握手版都支持），能设置自定义请求头的客户端都可以。只支持 OAuth 登录或免鉴权的接不了：截至 2026-11，ChatGPT 网页版添加自定义 MCP 服务只有这两种选项；Claude 网页 / 桌面端的自定义连接器要看添加时有没有「Request headers」一栏（测试版，不是所有账号都有）。本服务不提供 OAuth，也不接受把令牌放在网址里。
+- 令牌填错或没带上时，有的客户端会提示「需要登录 / OAuth」而不是「令牌错误」，先检查请求头。
+- 助手能看到什么：记录的时间和数量（奶量、时长、尿布类型、体重身高头围）以及月龄；看不到备注、原话、标题、姓名、生日和照片，也不能新增或修改。体温、用药、接种不开放。查到的内容会发给那个助手背后的服务商，接不接由你决定。
+- 时区：记录里的时间不带时区。开启时会在 `/etc/babytime-sync.env` 写入 `TZ=Asia/Shanghai` 用来判断「今天」；不在这个时区就改这一行，再 `sudo systemctl restart babytime-sync`。
+- 关闭或换令牌：删掉 `/etc/babytime-sync.env` 里 `BABYTIME_MCP_TOKEN` 那一行，`sudo systemctl restart babytime-sync`，端点随即返回 404。要重新生成，再带着 `DEPLOY_MCP=1` 部署一次。
 
 ## 当前可用
 

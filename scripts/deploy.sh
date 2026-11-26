@@ -18,6 +18,8 @@ valid certificate email, but no domain.
 Set DEPLOY_SYNC=1 in .deploy.env to also install the family sync service
 (HTTPS modes only, needs Node.js 22.18+ on the server); the family key is
 printed once on first install.
+Add DEPLOY_MCP=1 (with DEPLOY_SYNC=1) to also enable the read-only MCP endpoint
+at /sync/mcp for your own AI assistant; its separate token is printed once.
 Domain mode requires completed ICP filing for mainland hosting, DNS pointing to
 the ECS instance, inbound TCP ports 80 and 443, and a valid certificate email.
 USAGE
@@ -48,6 +50,8 @@ DEPLOY_PUBLIC_IP="${DEPLOY_PUBLIC_IP:-}"
 DEPLOY_ROOT="${DEPLOY_ROOT:-/var/www/babytime}"
 DEPLOY_HTTP_PORT="${DEPLOY_HTTP_PORT:-80}"
 DEPLOY_ROOT="${DEPLOY_ROOT%/}"
+DEPLOY_SYNC="${DEPLOY_SYNC:-0}"
+DEPLOY_MCP="${DEPLOY_MCP:-0}"
 
 case "$DEPLOY_MODE" in
   ip|ip-https|domain) ;;
@@ -61,6 +65,8 @@ case "/$DEPLOY_ROOT/" in
   */../*) die "DEPLOY_ROOT cannot contain '..' path segments." ;;
 esac
 [[ "$DEPLOY_HTTP_PORT" =~ ^[0-9]{1,5}$ ]] || die "DEPLOY_HTTP_PORT must be a port number from 1 to 65535."
+[[ "$DEPLOY_MCP" =~ ^[01]$ ]] || die "DEPLOY_MCP must be 0 or 1."
+[[ "$DEPLOY_MCP" == "0" || "$DEPLOY_SYNC" == "1" ]] || die "DEPLOY_MCP=1 needs DEPLOY_SYNC=1; the MCP endpoint is part of the sync service."
 ((10#$DEPLOY_HTTP_PORT >= 1 && 10#$DEPLOY_HTTP_PORT <= 65535)) || die "DEPLOY_HTTP_PORT must be a port number from 1 to 65535."
 
 is_ipv4() {
@@ -111,9 +117,14 @@ trap cleanup_local EXIT
 mkdir -p "$LOCAL_PACKAGE/dist"
 cp -a "$REPO_ROOT/dist/." "$LOCAL_PACKAGE/dist/"
 cp "$REPO_ROOT/scripts/deploy-remote.sh" "$LOCAL_PACKAGE/deploy-remote.sh"
-if [[ "${DEPLOY_SYNC:-0}" == "1" ]]; then
+if [[ "$DEPLOY_SYNC" == "1" ]]; then
   [[ "$DEPLOY_MODE" != "ip" ]] || die "DEPLOY_SYNC=1 needs ip-https or domain mode; the family key must not travel over HTTP."
-  cp "$REPO_ROOT/server/sync.ts" "$LOCAL_PACKAGE/sync.ts"
+  # The sync service runs unbundled: ship server/sync.ts plus every file it imports, keeping the tree layout.
+  while IFS= read -r sync_file; do
+    mkdir -p "$LOCAL_PACKAGE/sync/$(dirname "$sync_file")"
+    cp "$REPO_ROOT/$sync_file" "$LOCAL_PACKAGE/sync/$sync_file"
+  done < <(node "$REPO_ROOT/scripts/sync-files.ts")
+  [[ -f "$LOCAL_PACKAGE/sync/server/sync.ts" ]] || die "Could not collect the sync service files (needs local Node.js 22.18+)."
 fi
 
 printf 'Preparing upload to %s...\n' "$SSH_TARGET"
@@ -122,7 +133,7 @@ REMOTE_STAGE="$(ssh "$SSH_TARGET" 'mktemp -d /tmp/babytime-deploy.XXXXXX')"
 tar -C "$LOCAL_PACKAGE" -czf - . | ssh "$SSH_TARGET" "mkdir -p '$REMOTE_STAGE' && tar -xzf - -C '$REMOTE_STAGE'"
 
 printf 'Deploying in %s mode to %s...\n' "$DEPLOY_MODE" "$SSH_TARGET"
-if ssh -tt "$SSH_TARGET" "sudo bash '$REMOTE_STAGE/deploy-remote.sh' '$DEPLOY_MODE' '$DEPLOY_ROOT' '$DEPLOY_PUBLIC_IP' '$DEPLOY_DOMAIN' '$LETSENCRYPT_EMAIL' '$REMOTE_STAGE' '$DEPLOY_HTTP_PORT'"; then
+if ssh -tt "$SSH_TARGET" "sudo bash '$REMOTE_STAGE/deploy-remote.sh' '$DEPLOY_MODE' '$DEPLOY_ROOT' '$DEPLOY_PUBLIC_IP' '$DEPLOY_DOMAIN' '$LETSENCRYPT_EMAIL' '$REMOTE_STAGE' '$DEPLOY_HTTP_PORT' '$DEPLOY_MCP'"; then
   ssh "$SSH_TARGET" "rm -rf -- '$REMOTE_STAGE'"
 else
   printf 'Deployment failed; remote staging files were kept at %s for inspection.\n' "$REMOTE_STAGE" >&2

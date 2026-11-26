@@ -8,6 +8,7 @@ DOMAIN="${4:-}"
 EMAIL="${5:-}"
 STAGE="${6:?staging path is required}"
 HTTP_PORT="${7:-80}"
+MCP="${8:-0}"
 
 die() {
   printf 'remote deploy: %s\n' "$1" >&2
@@ -26,6 +27,7 @@ esac
 [[ "$STAGE" =~ ^/tmp/babytime-deploy\.[A-Za-z0-9]+$ ]] || die "Invalid staging path."
 [[ -f "$STAGE/dist/index.html" ]] || die "Uploaded build is incomplete."
 [[ "$HTTP_PORT" =~ ^[0-9]{1,5}$ ]] || die "Invalid HTTP port."
+[[ "$MCP" =~ ^[01]$ ]] || die "Invalid MCP flag."
 ((10#$HTTP_PORT >= 1 && 10#$HTTP_PORT <= 65535)) || die "Invalid HTTP port."
 
 if [[ "$MODE" == ip* ]]; then
@@ -147,8 +149,9 @@ fi
 SYNC_UNIT=/etc/systemd/system/babytime-sync.service
 SYNC_ENV=/etc/babytime-sync.env
 SYNC_KEY_CREATED=0
+MCP_TOKEN_CREATED=0
 
-# Family sync (docs/SYNC.md): only installed when deploy.sh uploads server/sync.ts
+# Family sync (docs/SYNC.md): only installed when deploy.sh uploads the sync/ tree
 # (DEPLOY_SYNC=1). Once installed, later deploys keep the /sync/ proxy.
 install_sync() {
   [[ "$MODE" != "ip" ]] || die "Sync needs HTTPS; deploy with ip-https or domain mode."
@@ -160,11 +163,30 @@ install_sync() {
   install -d -m 0750 -o babytime-sync -g babytime-sync /var/lib/babytime
   # P7.2：照片原片与缩略图存 ECS 本机磁盘，服务用户对目录可写。
   install -d -m 0750 -o babytime-sync -g babytime-sync /var/lib/babytime/media
-  install -d -m 0755 /opt/babytime-sync
-  install -m 0644 "$STAGE/sync.ts" /opt/babytime-sync/sync.ts
+  # Unbundled: server/sync.ts plus the src/ files it imports, same layout as the repo.
+  # Built next to the live directory and swapped in, so a failed copy never leaves the service without code.
+  rm -rf /opt/babytime-sync.new
+  install -d -m 0755 /opt/babytime-sync.new
+  cp -R "$STAGE/sync/." /opt/babytime-sync.new/
+  chown -R root:root /opt/babytime-sync.new
+  chmod -R u=rwX,go=rX /opt/babytime-sync.new
+  rm -rf /opt/babytime-sync
+  mv /opt/babytime-sync.new /opt/babytime-sync
   if [[ ! -s "$SYNC_ENV" ]]; then
     (umask 077 && printf 'BABYTIME_SYNC_KEY=%s\n' "$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')" > "$SYNC_ENV")
     SYNC_KEY_CREATED=1
+  fi
+  # A hand-edited env file may lack the final newline; appending would then corrupt the last key.
+  [[ -z "$(tail -c1 "$SYNC_ENV")" ]] || printf '\n' >> "$SYNC_ENV"
+  # Read-only MCP endpoint (docs/PLAN-P10-agent.md): its own token, never the family key.
+  # Remove the line and restart the service to turn the endpoint off again.
+  if [[ "$MCP" == "1" ]] && ! grep -q '^BABYTIME_MCP_TOKEN=' "$SYNC_ENV"; then
+    printf 'BABYTIME_MCP_TOKEN=%s\n' "$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')" >> "$SYNC_ENV"
+    MCP_TOKEN_CREATED=1
+  fi
+  # Records carry local wall-clock times without a zone; MCP queries need the family's zone to know what "today" is.
+  if grep -q '^BABYTIME_MCP_TOKEN=' "$SYNC_ENV" && ! grep -q '^TZ=' "$SYNC_ENV"; then
+    printf 'TZ=Asia/Shanghai\n' >> "$SYNC_ENV"
   fi
   cat > "$SYNC_UNIT" <<UNIT
 [Unit]
@@ -176,7 +198,7 @@ User=babytime-sync
 EnvironmentFile=$SYNC_ENV
 Environment=BABYTIME_SYNC_DB=/var/lib/babytime/sync.db
 Environment=BABYTIME_MEDIA_DIR=/var/lib/babytime/media
-ExecStart=$(command -v node) /opt/babytime-sync/sync.ts
+ExecStart=$(command -v node) /opt/babytime-sync/server/sync.ts
 Restart=always
 NoNewPrivileges=true
 ProtectSystem=strict
@@ -190,7 +212,7 @@ UNIT
   systemctl restart babytime-sync
 }
 
-if [[ -f "$STAGE/sync.ts" ]]; then
+if [[ -f "$STAGE/sync/server/sync.ts" ]]; then
   install_sync
 fi
 SYNC_LOCATION=""
@@ -474,6 +496,10 @@ if [[ "$SYNC_KEY_CREATED" -eq 1 ]]; then
   # Printed once to the terminal only; it stays readable by root in $SYNC_ENV.
   printf '\nFamily sync key (save it in a password manager, enter it on each device):\n  %s\n' \
     "$(sed -n 's/^BABYTIME_SYNC_KEY=//p' "$SYNC_ENV")"
+fi
+if [[ "$MCP_TOKEN_CREATED" -eq 1 ]]; then
+  printf '\nRead-only MCP token for https://%s/sync/mcp (give it only to your own AI assistant, as an Authorization: Bearer header):\n  %s\n' \
+    "$SERVER_NAME" "$(sed -n 's/^BABYTIME_MCP_TOKEN=//p' "$SYNC_ENV")"
 fi
 if [[ -f "$SYNC_UNIT" ]]; then
   curl -fsS -H 'X-Forwarded-Proto: https' http://127.0.0.1:8787/sync/health >/dev/null 2>&1 &&
