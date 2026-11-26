@@ -1,6 +1,7 @@
-// BabyTime 家庭同步服务（P4.3 / P7.2）：单文件、只用 Node 标准库（需 Node ≥ 22.18：node:sqlite + 直接运行 .ts）。
+// BabyTime 家庭同步服务（P4.3 / P7.2）：只用 Node 标准库（需 Node ≥ 22.18：node:sqlite + 直接运行 .ts），不打包。
 // 结构化 JSON 存 SQLite；照片原片与缩略图存本机磁盘目录。冲突以服务端时间为准，后写者胜。
-// 设计见 docs/SYNC.md 与 docs/PLAN-P7-multi-photo-media-sync.md。
+// P10.3 起带一个可选的只读 MCP 端点（./mcp.ts），它复用 src/domain 的查询函数，所以部署时要连同依赖一起拷贝（scripts/sync-files.ts）。
+// 设计见 docs/SYNC.md、docs/PLAN-P7-multi-photo-media-sync.md 与 docs/PLAN-P10-agent.md。
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
@@ -15,6 +16,7 @@ import {
 import { join } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { handleMcp, type McpData } from "./mcp.ts";
 
 export const VERSION = "2";
 export const MAX_BODY = 1024 * 1024;
@@ -28,6 +30,8 @@ export type MediaVariant = (typeof MEDIA_VARIANTS)[number];
 export const MEDIA_ID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const DEFAULT_MEDIA_DIR = "/var/lib/babytime/media";
+/** MCP 端点每分钟最多处理的请求数：规范要求限流，也防止助手陷入循环时拖慢家庭同步。 */
+export const MCP_MAX_PER_MINUTE = 120;
 
 export function mediaFileName(id: string, variant: MediaVariant): string {
   return variant === "thumb" ? `${id}.thumb` : id;
@@ -101,6 +105,7 @@ export function openStore(
     mediaPayload: db.prepare(
       "select payload from records where kind = 'media' and id = ? and deleted = 0",
     ),
+    entries: db.prepare("select payload from records where kind = 'entry' and deleted = 0"),
   };
   // 服务端时钟严格递增：同一毫秒内的多次写入也能被 since 区分开。
   let last = Number((q.maxMs.get() as Row | undefined)?.m ?? 0);
@@ -201,7 +206,21 @@ export function openStore(
     }
   }
 
-  return { pull, push, reset, blob, putBlob, mediaMime, close: () => db.close() };
+  /**
+   * MCP 查询用：未删除的记录与宝宝档案。示例数据本来就不同步，这里再挡一次。
+   * shortcut: 每次调用全量读出并解析 entry；记录到几万条、查询变慢时再给 capturedAt 建表达式索引按日期取。
+   */
+  function mcpData(): McpData {
+    const profiles = (q.singleton.get("profiles") as Row | undefined)?.payload;
+    return {
+      profiles: profiles ? JSON.parse(profiles as string) : [],
+      entries: (q.entries.all() as Row[])
+        .map((row) => JSON.parse(row.payload as string) as McpData["entries"][number])
+        .filter((entry) => !entry.demo),
+    };
+  }
+
+  return { pull, push, reset, blob, putBlob, mediaMime, mcpData, close: () => db.close() };
 }
 
 /** 照片原片的 Content-Type 白名单：只放行 image/*。 */
@@ -237,6 +256,14 @@ function sameKey(given: string, expected: string) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+function sameOrigin(origin: string, host?: string) {
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
+
 interface BodyResult {
   status?: number;
   error?: string;
@@ -263,15 +290,23 @@ async function readJsonBody(req: IncomingMessage, limit: number): Promise<BodyRe
 export function createHandler({
   store,
   key,
+  mcpToken = "",
   allowHttp = false,
   mediaDir = process.env.BABYTIME_MEDIA_DIR ?? DEFAULT_MEDIA_DIR,
+  clock = Date.now,
 }: {
   store: Store;
   key: string;
+  /** 只读 MCP 令牌；留空时 /sync/mcp 不存在。 */
+  mcpToken?: string;
   allowHttp?: boolean;
   mediaDir?: string;
+  clock?: () => number;
 }) {
   if (!key || key.length < 32) throw new Error("BABYTIME_SYNC_KEY 至少 32 个字符。");
+  // 两者相同的话，交给外部助手的「只读」令牌就能写记录、取原片。
+  if (mcpToken && (mcpToken.length < 32 || mcpToken === key))
+    throw new Error("BABYTIME_MCP_TOKEN 至少 32 个字符，且不能和家庭密钥相同。");
   const send = (res: ServerResponse, status: number, body: unknown) => {
     res.writeHead(status, {
       "content-type": "application/json; charset=utf-8",
@@ -421,6 +456,47 @@ export function createHandler({
     return send(res, 405, { error: "不支持的请求方法。" });
   }
 
+  let windowStart = 0;
+  let windowCount = 0;
+
+  async function mcpRoute(req: IncomingMessage, res: ServerResponse) {
+    if (!mcpToken) return send(res, 404, { error: "没有这个接口。" });
+    // 规范要求校验 Origin：浏览器里别的网站发来的请求一律拒绝。
+    if (req.headers.origin !== undefined && !sameOrigin(req.headers.origin, req.headers.host))
+      return send(res, 403, { error: "不接受这个来源的请求。" });
+    if (req.method !== "POST") {
+      res.setHeader("allow", "POST");
+      return send(res, 405, { error: "不支持的请求方法。" });
+    }
+    const auth = req.headers.authorization ?? "";
+    if (!auth.startsWith("Bearer ") || !sameKey(auth.slice(7), mcpToken)) {
+      res.setHeader("www-authenticate", "Bearer");
+      return send(res, 401, { error: "MCP 令牌不正确。" });
+    }
+    const now = clock();
+    if (now - windowStart >= 60_000) {
+      windowStart = now;
+      windowCount = 0;
+    }
+    if (++windowCount > MCP_MAX_PER_MINUTE) {
+      res.setHeader("retry-after", "60");
+      return send(res, 429, { error: "请求太频繁，请稍后再试。" });
+    }
+    const parsed = await readJsonBody(req, MAX_BODY);
+    if (parsed.status)
+      return send(res, parsed.status, {
+        jsonrpc: "2.0",
+        error: { code: parsed.status === 400 ? -32700 : -32600, message: parsed.error },
+      });
+    const reply = handleMcp(req.headers, parsed.body!, store.mcpData, new Date(now));
+    if (reply.body === undefined) {
+      res.writeHead(reply.status);
+      res.end();
+      return;
+    }
+    return send(res, reply.status, reply.body);
+  }
+
   return async (req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const path = url.pathname;
@@ -428,11 +504,11 @@ export function createHandler({
     // Nginx 负责 TLS 并带上 X-Forwarded-Proto；直接走 http 的请求一律拒绝，密钥不能明文上网。
     if (!allowHttp && req.headers["x-forwarded-proto"] !== "https")
       return send(res, 400, { error: "只接受 HTTPS 请求。" });
-    const auth = req.headers.authorization ?? "";
-    if (!auth.startsWith("Bearer ") || !sameKey(auth.slice(7), key))
-      return send(res, 401, { error: "家庭密钥不正确。" });
-
     try {
+      if (path === "/sync/mcp") return await mcpRoute(req, res);
+      const auth = req.headers.authorization ?? "";
+      if (!auth.startsWith("Bearer ") || !sameKey(auth.slice(7), key))
+        return send(res, 401, { error: "家庭密钥不正确。" });
       if (path.startsWith("/sync/media/"))
         return await mediaRoute(req, res, path, url.searchParams);
       if (req.method !== "POST") return send(res, 405, { error: "不支持的请求方法。" });
@@ -479,6 +555,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const handler = createHandler({
     store,
     key: process.env.BABYTIME_SYNC_KEY ?? "",
+    mcpToken: process.env.BABYTIME_MCP_TOKEN ?? "",
     allowHttp: process.env.BABYTIME_SYNC_ALLOW_HTTP === "1",
     mediaDir,
   });

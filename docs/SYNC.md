@@ -91,6 +91,7 @@ interface SyncMeta {
 | `POST` | `/sync/pull` | 入参 `{ since?: string }`，返回 `{ now, entries, vaccinations, recaps, media, baby?, vaccinePlan?, milestones }`，只含 `serverUpdatedAt > since` 的条目（含墓碑） |
 | `POST` | `/sync/push` | 入参 `{ deviceId, records[], singletons{} }`，返回 `{ now, applied, rejected[] }`（落地格式见第 14 节；P5 起 `singletons` 只有 `profiles`） |
 | `POST` | `/sync/reset` | 家庭密钥 + 确认口令 `{"confirm":"清空同步数据"}`，清空服务端数据（回滚用） |
+| `POST` | `/sync/mcp` | P10.3：可选的只读 MCP 端点，给家长自己的 AI 助手查记录。用单独的只读令牌，不认家庭密钥；默认关闭（404）。见 `docs/PLAN-P10-agent.md` |
 
 约定：
 
@@ -229,6 +230,8 @@ create table milestones (
 - **密钥存放**：服务器上在 `/etc/babytime-sync.env`（仅 root 可读），首次安装时打印一次到终端；客户端只存 localStorage `babytime.sync`，不进 workspace 与备份 JSON。
 - **清空本机数据**会同时清除本机的家庭密钥（否则下次同步会把服务器上的记录全部拉回来）；服务器与家人设备不受影响。
 - **本机开发**：`vite.config.ts` 把 `/sync/` 代理到 `127.0.0.1:8787`，`BABYTIME_SYNC_ALLOW_HTTP=1 node server/sync.ts` 起服务端；`syncUnavailableReason()` 用 `isSecureContext` 判断，`127.0.0.1` / `localhost` 放行，部署后的 http 地址仍被拦下。
+
+- **P10.3 起不再是单文件部署**：`server/sync.ts` import 了 `server/mcp.ts` 和 `src/domain` 里的只读查询函数，仍然不打包。部署脚本按 `scripts/sync-files.ts` 算出的 import 闭包拷贝并保留目录结构，服务器上的入口从 `/opt/babytime-sync/sync.ts` 变为 `/opt/babytime-sync/server/sync.ts`。`/etc/babytime-sync.env` 可能多出 `BABYTIME_MCP_TOKEN` 与 `TZ` 两行。
 
 ## 15. 多宝宝（P5）对同步的影响
 

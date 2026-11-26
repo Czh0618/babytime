@@ -29,6 +29,9 @@ import { refreshSyncState, syncState } from "./lib/sync-service";
 import { refreshMediaSyncState } from "./lib/media-sync";
 import BackupReminder from "./components/BackupReminder.vue";
 import QuickLogCard from "./components/QuickLogCard.vue";
+import AgentHome from "./components/AgentHome.vue";
+import { homeMode, setHomeMode } from "./lib/home-mode";
+import type { EditProposal } from "./domain/agent-edit";
 import FirstRunGuide from "./components/FirstRunGuide.vue";
 import TodayCareSummary from "./components/TodayCareSummary.vue";
 import AgeGuideCard from "./components/AgeGuideCard.vue";
@@ -104,7 +107,7 @@ import type {
 
 type Overlay =
   | { kind: "import" }
-  | { kind: "voice" }
+  | { kind: "voice"; text?: string }
   | { kind: "batchEdit"; ids: string[] }
   | {
       kind: "editor";
@@ -277,6 +280,10 @@ function openVoice() {
   formError.value = "";
   overlay.value = { kind: "voice" };
 }
+function openVoiceWith(text?: string) {
+  formError.value = "";
+  overlay.value = { kind: "voice", text };
+}
 /** 每个宝宝各有一条计时；旧状态没有 babyId 时归当前宝宝。 */
 const activeTimers = ref<ActiveTimer[]>(readActiveTimers());
 const babyOfTimer = (timer: ActiveTimer) =>
@@ -359,6 +366,7 @@ const recentQuick = ref<{
   previousDraft?: EntryDraft;
   ids?: string[];
   editLabel?: string;
+  undoMessage?: string;
 } | null>(null);
 let quickTimer: ReturnType<typeof setTimeout> | undefined;
 const guideSeen = ref(readFlag("babytime.guideSeen"));
@@ -428,13 +436,14 @@ function undoQuick(id: string) {
   const entry = workspace.value.entries.find((item) => item.id === id);
   const previousDraft =
     recentQuick.value?.id === id ? recentQuick.value.previousDraft : undefined;
+  const undoMessage = recentQuick.value?.undoMessage ?? "已恢复为睡着状态。";
   recentQuick.value = null;
   clearTimeout(quickTimer);
   if (!entry) return;
   if (previousDraft) {
     void perform(
       () => model.saveEntry(previousDraft, undefined, entry),
-      "已恢复为睡着状态。",
+      undoMessage,
     );
   } else {
     void perform(() => model.deleteEntry(entry), "已撤销这条快记。");
@@ -599,11 +608,10 @@ async function saveEntry(draft: EntryDraft, slots: MediaSlotInput[]) {
 
 async function saveVoice(drafts: VoiceDraft[], batchId: string, direct = false) {
   let count = 0;
-  if (
-    await perform(async () => {
-      count = await model.saveVoiceEntries(drafts, batchId);
-    })
-  ) {
+  const saved = await perform(async () => {
+    count = await model.saveVoiceEntries(drafts, batchId);
+  });
+  if (saved) {
     overlay.value = null;
     navigate("time");
     if (direct && count) {
@@ -614,6 +622,24 @@ async function saveVoice(drafts: VoiceDraft[], batchId: string, direct = false) 
       quickTimer = setTimeout(() => recentQuick.value = null, 12_000);
     } else say(count ? `已保存 ${count} 条照护记录。` : "这批照护记录已经保存。");
   }
+  return saved;
+}
+
+/** 助手模式里家长确认过的修改：走和编辑窗口相同的保存，12 秒内可撤销回原样。 */
+async function applyAgentEdit(proposal: EditProposal) {
+  const saved = await perform(() => model.saveEntry(proposal.draft, undefined, proposal.entry));
+  if (saved) {
+    recentQuick.value = {
+      id: proposal.entry.id,
+      label: "修改",
+      at: localDateTime(),
+      previousDraft: proposal.previous,
+      undoMessage: "已撤销这次修改。",
+    };
+    clearTimeout(quickTimer);
+    quickTimer = setTimeout(() => (recentQuick.value = null), 12_000);
+  }
+  return saved;
 }
 
 async function createRecap(draft: RecapDraft) {
@@ -984,6 +1010,7 @@ onBeforeUnmount(() => {
           :media="media"
           :pending-count="pending.length"
           :night="night"
+          :minimal="homeMode === 'agent'"
           @add="openImport"
           @demo="perform(model.loadDemo, '已加载示例，可随时在家庭页清除。')"
           @review="navigate('inbox')"
@@ -1004,53 +1031,76 @@ onBeforeUnmount(() => {
               @sync="overlay = { kind: 'syncSettings' }"
               @dismiss="dismissGuide"
             />
-            <QuickLogCard
-              :timer="currentTimer"
-              :context="quickState"
-              :recent="recentQuick"
-              :night="night"
-              @quick="quickLog"
-              @repeat="quickLog('feeding', true)"
-              @undo="undoQuick"
-              @edit="editQuick"
-              @manual-sleep="manualSleep"
-              @start="startTimer"
-              @switch="switchTimer"
-              @finish="finishTimer"
-              @cancel="cancelTimer"
-            />
-            <VoiceEntryCard @start="openVoice" />
+            <div class="home-mode" role="group" aria-label="今天页布局">
+              <button type="button" :aria-pressed="homeMode === 'agent'" @click="setHomeMode('agent')">助手</button>
+              <button type="button" :aria-pressed="homeMode === 'classic'" @click="setHomeMode('classic')">经典</button>
+            </div>
+            <template v-if="homeMode === 'classic'">
+              <QuickLogCard
+                :timer="currentTimer"
+                :context="quickState"
+                :recent="recentQuick"
+                :night="night"
+                @quick="quickLog"
+                @repeat="quickLog('feeding', true)"
+                @undo="undoQuick"
+                @edit="editQuick"
+                @manual-sleep="manualSleep"
+                @start="startTimer"
+                @switch="switchTimer"
+                @finish="finishTimer"
+                @cancel="cancelTimer"
+              />
+              <VoiceEntryCard @start="openVoice" />
+            </template>
             <BackupReminder
               v-if="showBackupReminder"
               @export="downloadBackup"
               @dismiss="backupDismissed = true"
             />
-            <AnniversaryCard
-              v-if="anniversary && !anniversaryDismissed"
-              :anniversary="anniversary"
-              :ai-ready="aiReady"
-              :baby-name="activeProfile.name"
-              @dismiss="anniversaryDismissed = true"
-            />
-            <TodayCareSummary
+            <AgentHome
+              v-if="homeMode === 'agent'"
+              :key="activeProfile.id"
               :entries="entries"
-              :night="night"
               :age-months="ageMonths"
-              @voice="openVoice"
-              @open="(entry) => (overlay = { kind: 'detail', id: entry.id })"
-            />
-            <HandoffCard
-              v-if="handoff"
-              :summary="handoff"
-              :ai-ready="aiReady"
               :baby-name="activeProfile.name"
+              :recent="recentQuick"
+              :save="(drafts, batchId) => saveVoice(drafts, batchId, true)"
+              :apply-edit="applyAgentEdit"
+              @voice="openVoiceWith"
+              @classic="setHomeMode('classic')"
+              @open="(entry) => (overlay = { kind: 'detail', id: entry.id })"
+              @undo="undoQuick"
+              @edit="editQuick"
             />
-            <AgeGuideCard
-              :baby="activeProfile"
-              :milestones="milestones"
-              @record="openActivity"
-              @milestone="toggleMilestoneKey"
-            />
+            <template v-else>
+              <AnniversaryCard
+                v-if="anniversary && !anniversaryDismissed"
+                :anniversary="anniversary"
+                :ai-ready="aiReady"
+                :baby-name="activeProfile.name"
+                @dismiss="anniversaryDismissed = true"
+              />
+              <TodayCareSummary
+                :entries="entries"
+                :night="night"
+                :age-months="ageMonths"
+                @voice="openVoice"
+                @open="(entry) => (overlay = { kind: 'detail', id: entry.id })"
+              />
+              <HandoffCard
+                v-if="handoff"
+                :summary="handoff"
+                :ai-ready="aiReady"
+                :baby-name="activeProfile.name"
+              />
+              <AgeGuideCard
+                :baby="activeProfile"
+                :milestones="milestones"
+                @record="openActivity"
+                @milestone="toggleMilestoneKey"
+              />
+            </template>
           </template>
         </TimeView>
         <InboxView
@@ -1167,6 +1217,7 @@ onBeforeUnmount(() => {
     <VoiceEntryDialog
       v-if="overlay?.kind === 'voice'"
       :busy="busy"
+      :initial-text="overlay.text"
       :error="formError"
       @close="overlay = null"
       @save="saveVoice"
