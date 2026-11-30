@@ -6,15 +6,6 @@ import { isWorkspace, parseBackup, parseBackupContent } from "../src/domain/work
 
 function workspaceWithRecap() {
   const workspace = demoWorkspace();
-  workspace.candidates.push({
-    id: "legacy-candidate",
-    mediaIds: [workspace.media[0]!.id],
-    title: "旧候选",
-    note: "",
-    capturedAt: "2026-11-05T10:00",
-    origin: "upload",
-    status: "pending",
-  });
   workspace.recaps.push({
     id: "recap", title: "第一份回顾", entryIds: [workspace.entries[0]!.id],
     dateFrom: "2026-01-01", dateTo: "2026-12-31", createdAt: "2026-11-06T10:00:00Z",
@@ -60,14 +51,14 @@ test("非 JSON、版本不符、结构缺失的备份都会被拒绝", () => {
 });
 
 test("只有 ID、缺少界面必需字段的各类列表项在恢复前被拒绝", () => {
-  for (const list of ["entries", "candidates", "media", "recaps"] as const) {
+  for (const list of ["entries", "media", "recaps"] as const) {
     const workspace = { ...workspaceWithRecap(), [list]: [{ id: "broken" }] };
     assert.equal(isWorkspace(workspace), true, "本机读取继续沿用浅层兼容校验");
     assert.throws(() => parseBackup(JSON.stringify(workspace)), /不兼容|字段/);
   }
 });
 
-test("记录、候选、媒体和回顾的错误字段类型及非有限数值被拒绝", () => {
+test("记录、媒体和回顾的错误字段类型及非有限数值被拒绝", () => {
   const badFields = {
     entries: [
       { title: null }, { note: {} }, { capturedAt: undefined }, { tag: 1 },
@@ -80,10 +71,6 @@ test("记录、候选、媒体和回顾的错误字段类型及非有限数值�
       { care: { kind: "sleep", sourceText: "原话", sleepState: "invalid" } },
       { care: { kind: "diaper", sourceText: "原话", diaper: "invalid" } },
     ],
-    candidates: [
-      { mediaIds: "m1" }, { title: [] }, { note: false }, { capturedAt: 1 },
-      { origin: "unknown" }, { status: "unknown" }, { end: Infinity }, { suggestion: {} },
-    ],
     media: [
       { kind: "audio" }, { name: null }, { mime: false }, { size: "100" },
       { size: -1 }, { capturedAt: undefined }, { theme: "unknown" },
@@ -94,7 +81,7 @@ test("记录、候选、媒体和回顾的错误字段类型及非有限数值�
       { dateFrom: false }, { dateTo: undefined }, { createdAt: 1 },
     ],
   };
-  for (const list of ["entries", "candidates", "media", "recaps"] as const) {
+  for (const list of ["entries", "media", "recaps"] as const) {
     for (const fields of badFields[list]) {
       const workspace = workspaceWithRecap();
       Object.assign(workspace[list][0]!, fields);
@@ -105,7 +92,7 @@ test("记录、候选、媒体和回顾的错误字段类型及非有限数值�
 });
 
 test("每个列表的空 ID 和重复 ID 均被拒绝", () => {
-  for (const list of ["entries", "candidates", "media", "recaps"] as const) {
+  for (const list of ["entries", "media", "recaps"] as const) {
     const workspace = workspaceWithRecap();
     const first = workspace[list][0]!;
     for (const id of ["", "   "]) {
@@ -117,13 +104,30 @@ test("每个列表的空 ID 和重复 ID 均被拒绝", () => {
   }
 });
 
-test("合法旧 JSON 保留可选照护字段，并允许缺失媒体引用稍后补回", () => {
-  const workspace = workspaceWithRecap();
-  workspace.entries[0]!.mediaIds = ["missing-original"];
-  workspace.entries[0]!.care = { kind: "feeding", sourceText: "喝了 80 毫升", amountMl: 80 };
+test("合法旧 JSON 保留可选照护字段，含遗留 candidates 的备份可无损导入并自动剥离", () => {
+  const workspace = workspaceWithRecap() as unknown as Record<string, unknown>;
+  const entries = workspace.entries as Array<Record<string, unknown>>;
+  entries[0] = {
+    ...entries[0],
+    mediaIds: ["missing-original"],
+    candidateId: "legacy-c1",
+    care: { kind: "feeding", sourceText: "喝了 80 毫升", amountMl: 80 },
+  };
+  workspace.candidates = [
+    {
+      id: "legacy-candidate",
+      mediaIds: ["m1"],
+      title: "旧候选",
+      note: "",
+      capturedAt: "2026-11-05T10:00",
+      origin: "upload",
+      status: "pending",
+    },
+  ];
   const restored = parseBackup(JSON.stringify(workspace));
-  assert.deepEqual(restored, JSON.parse(JSON.stringify(workspace)));
+  assert.equal("candidates" in restored, false);
   assert.equal(restored.entries[0]!.care!.inputId, undefined);
+  assert.equal(restored.entries[0]!.mediaIds![0], "missing-original");
 });
 
 test("带原片的新备份封装通过严格工作区校验", () => {

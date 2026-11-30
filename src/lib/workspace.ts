@@ -20,6 +20,7 @@ import {
   addDemo,
   removeDemo,
   removeEntry,
+  removeVaccinationRecord,
   validateEntry,
   validateRecap,
 } from "../domain/records";
@@ -89,7 +90,7 @@ function deviceId(): string {
 function tagActiveBaby(target: Workspace) {
   if (!Array.isArray(target.vaccinations)) target.vaccinations = [];
   const id = target.activeProfileId;
-  for (const key of ["media", "candidates", "entries", "recaps", "vaccinations"] as const)
+  for (const key of ["media", "entries", "recaps", "vaccinations"] as const)
     for (const item of target[key] ?? [])
       if (!item.babyId) item.babyId = id;
 }
@@ -448,8 +449,6 @@ export function useWorkspace() {
       referencedElsewhere(next, id, entryId),
     );
     const drop = ids.filter((id) => !blockers.includes(id));
-    for (const item of next.candidates)
-      item.mediaIds = item.mediaIds.filter((id) => !drop.includes(id));
     next.media = next.media.filter((item) => !drop.includes(item.id));
     return drop;
   }
@@ -589,11 +588,16 @@ export function useWorkspace() {
     return count;
   }
 
-  /** P7.1：勾选删除原片时，只删这条记录独有、没有别人引用的素材；视频与照片一视同仁。 */
-  async function deleteEntry(entry: GrowthEntry, withOriginal = false) {
+  async function deleteEntry(
+    entry: GrowthEntry,
+    withOriginal = false,
+    withLinkedVaccination = false,
+  ) {
     const ids = entry.mediaIds ?? [];
     if (!withOriginal || !ids.length)
-      return update((next) => removeEntry(next, entry.id));
+      return update((next) =>
+        removeEntry(next, entry.id, { removeLinkedVaccination: withLinkedVaccination }),
+      );
     const action = writes
       .catch(() => {})
       .then(async () => {
@@ -601,7 +605,7 @@ export function useWorkspace() {
         const beforeMedia = next.media;
         const drop = dropUnusedMedia(next, ids, entry.id);
         const removed = beforeMedia.filter((media) => drop.includes(media.id));
-        removeEntry(next, entry.id);
+        removeEntry(next, entry.id, { removeLinkedVaccination: withLinkedVaccination });
         stampChanges(workspace.value, next, deviceId());
         if (drop.length) await removeMediaAndWorkspace(drop, next);
         else await writeWorkspace(next);
@@ -614,11 +618,10 @@ export function useWorkspace() {
     return action;
   }
 
-  /** 复用删除/原片清理/墓碑路径，保留本批以外的记录。 */
   async function undoImport(ids: string[]) {
     for (const id of ids) {
       const entry = workspace.value.entries.find(item => item.id === id);
-      if (entry) await deleteEntry(entry, true);
+      if (entry) await deleteEntry(entry, true, true);
     }
   }
 
@@ -658,9 +661,9 @@ export function useWorkspace() {
     return id;
   }
 
-  async function removeVaccination(id: string) {
+  async function removeVaccination(id: string, withLinkedEntry = false) {
     await update((next) => {
-      next.vaccinations = next.vaccinations!.filter((item) => item.id !== id);
+      removeVaccinationRecord(next, id, { removeLinkedEntry: withLinkedEntry });
     });
   }
 
@@ -766,7 +769,6 @@ export function useWorkspace() {
       next.entries = next.entries.filter(gone);
       next.recaps = next.recaps.filter(gone);
       next.media = next.media.filter(gone);
-      next.candidates = next.candidates.filter(gone);
       next.vaccinations = (next.vaccinations ?? []).filter(gone);
     });
     clearAgentChats(id);

@@ -30,20 +30,17 @@ export function normalizeMediaIds(value: unknown): string[] {
  * 幂等；本机读取、备份恢复、同步合并三条入口都要先调用它。
  */
 export function migrateMediaIds<T extends StoredWorkspace>(workspace: T): T {
-  const lists = [workspace.entries, workspace.candidates] as unknown as Array<
-    Array<Record<string, unknown>>
-  >;
-  for (const list of lists)
-    for (const item of list) {
-      if (!("mediaIds" in item)) {
-        const legacy = item.mediaId;
-        item.mediaIds =
-          typeof legacy === "string" && legacy ? [legacy] : [];
-      } else if (Array.isArray(item.mediaIds))
-        item.mediaIds = normalizeMediaIds(item.mediaIds);
-      // 已经是 mediaIds 但类型不对时原样保留，交给严格校验拒绝，别悄悄吞掉数据。
-      delete item.mediaId;
-    }
+  const entries = workspace.entries as unknown as Array<Record<string, unknown>>;
+  for (const item of entries) {
+    if (!("mediaIds" in item)) {
+      const legacy = item.mediaId;
+      item.mediaIds =
+        typeof legacy === "string" && legacy ? [legacy] : [];
+    } else if (Array.isArray(item.mediaIds))
+      item.mediaIds = normalizeMediaIds(item.mediaIds);
+    delete item.mediaId;
+  }
+  delete (workspace as unknown as Record<string, unknown>).candidates;
   return workspace;
 }
 
@@ -147,7 +144,7 @@ export function isWorkspace(value: unknown): value is StoredWorkspace {
     isDemoProfileRestorePoint(data.demoProfileRestorePoint) &&
     hasIds(data.media) &&
     hasIds(data.entries) &&
-    hasIds(data.candidates) &&
+    (data.candidates === undefined || hasIds(data.candidates)) &&
     hasIds(data.recaps)
   );
 }
@@ -295,16 +292,10 @@ function validBackupWorkspace(workspace: StoredWorkspace): boolean {
       typeof item.title === "string" && typeof item.note === "string" &&
       typeof item.capturedAt === "string" && typeof item.tag === "string" &&
       typeof item.favorite === "boolean" && typeof item.milestone === "boolean" &&
-      validMediaIds(item.mediaIds ?? []) && optionalString(item.candidateId) &&
+      validMediaIds(item.mediaIds ?? []) &&
+      optionalString((item as unknown as Record<string, unknown>).candidateId) &&
       optionalString(item.activityId) && optionalBoolean(item.demo) &&
       optionalNumber(item.start) && optionalNumber(item.end) && validCare(item.care)) &&
-    validItems(workspace.candidates, (item) =>
-      validMediaIds(item.mediaIds) && typeof item.title === "string" &&
-      typeof item.note === "string" && typeof item.capturedAt === "string" &&
-      ["demo", "upload"].includes(item.origin) &&
-      ["pending", "confirmed", "dismissed"].includes(item.status) &&
-      optionalString(item.suggestion) && optionalNumber(item.start) && optionalNumber(item.end),
-      false) &&
     validItems(workspace.recaps, (item) =>
       typeof item.title === "string" && typeof item.dateFrom === "string" &&
       typeof item.dateTo === "string" && typeof item.createdAt === "string" &&

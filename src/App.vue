@@ -40,12 +40,15 @@ import HandoffCard from "./components/HandoffCard.vue";
 import type { ParentActivity } from "./data/age-guides";
 import type { VoiceDraft } from "./domain/care-types";
 import {
+  pauseTimer as pauseActiveTimer,
+  resumeTimer as resumeActiveTimer,
   startTimer as createTimer,
   switchTimerSide,
   timerDraft,
   type ActiveTimer,
   type TimerSide,
 } from "./domain/timer";
+import { findLinkedVaccination, findLinkedVaccinationEntry } from "./domain/care-records";
 import { voiceDraftToEntry } from "./domain/voice-parser";
 import {
   manualSleepDraft,
@@ -58,7 +61,11 @@ import {
 } from "./domain/quick";
 import { resolveQuickLink } from "./domain/quick-link";
 import { ongoingSleep } from "./domain/sleep";
-import { readActiveTimers, writeActiveTimers } from "./lib/timer";
+import {
+  ACTIVE_TIMER_STORAGE_KEY,
+  readActiveTimers,
+  writeActiveTimers,
+} from "./lib/timer";
 import { localDateTime } from "./domain/date";
 import { ageOn } from "./domain/age";
 import { useWorkspace } from "./lib/workspace";
@@ -114,6 +121,7 @@ type Overlay =
       title: string;
       description: string;
       originalOption?: boolean;
+      linkedOptionLabel?: string;
       confirmLabel?: string;
       success?: string;
       action: () => Promise<void>;
@@ -160,6 +168,7 @@ const formError = ref("");
 const importErrors = ref<string[]>([]);
 const importWarnings = ref<string[]>([]);
 const originalChoice = ref(false);
+const linkedChoice = ref(true);
 const aiReady = computed(() => aiAvailable());
 const backupDismissed = ref(false);
 const lastBackupAt = ref<string | null>(null);
@@ -320,6 +329,21 @@ function startTimer(side: TimerSide = "left") {
 function switchTimer(side: TimerSide) {
   if (!currentTimer.value) return;
   putTimer(switchTimerSide(currentTimer.value, side, new Date()));
+}
+
+function pauseTimer() {
+  if (!currentTimer.value) return;
+  putTimer(pauseActiveTimer(currentTimer.value, new Date()));
+}
+
+function resumeTimer() {
+  if (!currentTimer.value) return;
+  putTimer(resumeActiveTimer(currentTimer.value, new Date()));
+}
+
+function syncTimersFromStorage(event: StorageEvent) {
+  if (event.key !== ACTIVE_TIMER_STORAGE_KEY && event.key !== null) return;
+  activeTimers.value = readActiveTimers();
 }
 
 /** 结束计时走现有确认流程：先给草稿，家长确认后按当前宝宝落库。 */
@@ -616,17 +640,25 @@ async function createRecap(draft: RecapDraft) {
 
 function openConfirm(config: Omit<Extract<Overlay, { kind: "confirm" }>, "kind">) {
   originalChoice.value = false;
+  linkedChoice.value = true;
   formError.value = "";
   overlay.value = { kind: "confirm", ...config };
 }
 
 function askDelete(entry: GrowthEntry) {
+  const linked = findLinkedVaccination(entry, workspace.value.vaccinations ?? []);
   openConfirm({
     title: "删除这条成长记录？",
     description:
       "删除后会从时间轴和引用它的回顾中移除。默认保留原片；也可以只删掉这条记录独有的原片，其它记录还在用的会保留。",
     originalOption: Boolean(entry.mediaIds?.length),
-    action: () => model.deleteEntry(entry, originalChoice.value),
+    ...(linked
+      ? {
+          linkedOptionLabel: `同时撤销健康页对应的「${linked.name || linked.code} 第 ${linked.dose} 剂」接种记录`,
+        }
+      : {}),
+    action: () =>
+      model.deleteEntry(entry, originalChoice.value, Boolean(linked) && linkedChoice.value),
   });
 }
 
@@ -752,7 +784,20 @@ function addVaccination(record: Omit<VaccinationRecord, "id" | "createdAt">) {
 }
 
 function removeVaccination(id: string) {
-  void perform(() => model.removeVaccination(id), "已撤销这剂接种记录。");
+  const record = (workspace.value.vaccinations ?? []).find((item) => item.id === id);
+  const linked = record ? findLinkedVaccinationEntry(record, workspace.value.entries) : undefined;
+  if (!linked) {
+    void perform(() => model.removeVaccination(id), "已撤销这剂接种记录。");
+    return;
+  }
+  openConfirm({
+    title: "撤销这剂接种记录？",
+    description: "这剂接种来自记录录入，是否一并删除时间轴里对应的记录？",
+    confirmLabel: "确认撤销",
+    success: "已撤销这剂接种记录。",
+    linkedOptionLabel: "同时删除时间轴对应的接种记录",
+    action: () => model.removeVaccination(id, linkedChoice.value),
+  });
 }
 
 function saveMeasurement(values: {
@@ -839,6 +884,7 @@ async function confirmAction() {
 
 onMounted(() => {
   window.addEventListener("hashchange", onHashChange);
+  window.addEventListener("storage", syncTimersFromStorage);
   refreshAIStatus();
   refreshSyncState();
   refreshMediaSyncState();
@@ -855,6 +901,7 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   window.removeEventListener("hashchange", onHashChange);
+  window.removeEventListener("storage", syncTimersFromStorage);
   document.removeEventListener("visibilitychange", refreshNight);
   document.removeEventListener("visibilitychange", syncWhenVisible);
   window.removeEventListener("online", syncOnline);
@@ -1011,6 +1058,8 @@ onBeforeUnmount(() => {
                 @manual-sleep="manualSleep"
                 @start="startTimer"
                 @switch="switchTimer"
+                @pause="pauseTimer"
+                @resume="resumeTimer"
                 @finish="finishTimer"
                 @cancel="cancelTimer"
               />
@@ -1234,6 +1283,12 @@ onBeforeUnmount(() => {
           v-model="originalChoice"
           type="checkbox"
         />同时删除这条记录独有的原片</label
+      >
+      <label v-if="overlay.linkedOptionLabel" class="check-field"
+        ><input
+          v-model="linkedChoice"
+          type="checkbox"
+        />{{ overlay.linkedOptionLabel }}</label
       >
       <p v-if="formError" class="form-error" role="alert">{{ formError }}</p>
       <div class="confirm-actions">

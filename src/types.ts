@@ -81,21 +81,6 @@ export interface MediaAsset extends SyncMeta {
   thumbnailUrl?: string;
 }
 
-export interface Candidate {
-  id: string;
-  babyId?: string;
-  /** P7.1：顺序即展示顺序；视频候选只有 1 个素材。 */
-  mediaIds: string[];
-  title: string;
-  suggestion?: string;
-  note: string;
-  capturedAt: string;
-  start?: number;
-  end?: number;
-  origin: "demo" | "upload";
-  status: "pending" | "confirmed" | "dismissed";
-}
-
 export interface EntryDraft {
   title: string;
   note: string;
@@ -113,7 +98,6 @@ export interface GrowthEntry extends EntryDraft, SyncMeta {
   babyId?: string;
   /** P7.1：旧数据里的 mediaId 在读入时迁移成单元素数组。 */
   mediaIds?: string[];
-  candidateId?: string;
   favorite: boolean;
   demo?: boolean;
 }
@@ -176,7 +160,7 @@ export interface Workspace {
   activeProfileId: string;
   demoProfileRestorePoint?: DemoProfileRestorePoint;
   media: MediaAsset[];
-  candidates: Candidate[];
+  candidates?: unknown[];
   entries: GrowthEntry[];
   recaps: Recap[];
   /** 接种记录；旧备份没有这个字段，读取时补空数组。 */
@@ -195,7 +179,7 @@ export interface LegacyWorkspace {
   baby: BabyProfile;
   demoProfileRestorePoint?: DemoProfileRestorePoint;
   media: MediaAsset[];
-  candidates: Candidate[];
+  candidates?: unknown[];
   entries: GrowthEntry[];
   recaps: Recap[];
   vaccinations?: VaccinationRecord[];

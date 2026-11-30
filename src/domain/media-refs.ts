@@ -12,7 +12,6 @@ export function referencedMediaIds(
   const ids = new Set<string>(extraIds);
   for (const item of workspace.media) ids.add(item.id);
   for (const item of workspace.entries) for (const id of item.mediaIds ?? []) ids.add(id);
-  for (const item of workspace.candidates) for (const id of item.mediaIds ?? []) ids.add(id);
   return [...ids].sort();
 }
 

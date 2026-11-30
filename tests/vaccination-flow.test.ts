@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseVoiceTranscript, voiceDraftToEntry } from "../src/domain/voice-parser.ts";
 import { addVoiceEntries, planVaccinationRecord } from "../src/domain/care-records.ts";
+import { removeEntry, removeVaccinationRecord } from "../src/domain/records.ts";
 import { emptyWorkspace } from "../src/domain/seed.ts";
 import { VACCINE_BY_CODE } from "../src/data/vaccines-2026.ts";
 import { buildVaccineIcs, icsFileName } from "../src/lib/ics.ts";
@@ -146,4 +147,43 @@ test("月末日期生成跨月的整日事件", () => {
   );
   assert.match(ics, /DTSTART;VALUE=DATE:20260228/);
   assert.match(ics, /DTEND;VALUE=DATE:20260301/);
+});
+
+test("删除时间轴接种记录时可联动撤销对应疫苗剂次，且不误删其他剂次", () => {
+  const workspace = emptyWorkspace();
+  const first = parseVoiceTranscript("上午十点打了百白破疫苗", now);
+  const second = parseVoiceTranscript("下午三点打了百白破疫苗", now);
+  addVoiceEntries(workspace, first, "v1");
+  addVoiceEntries(workspace, second, "v2");
+  assert.equal(workspace.entries.length, 2);
+  assert.equal(workspace.vaccinations?.length, 2);
+
+  removeEntry(workspace, workspace.entries[0]!.id, { removeLinkedVaccination: true });
+  assert.equal(workspace.entries.length, 1);
+  assert.equal(workspace.vaccinations?.length, 1);
+  assert.equal(workspace.vaccinations![0]!.dose, 2);
+});
+
+test("健康页撤销关联疫苗剂次时可联动删除时间轴记录及回顾引用，同批次允许重录", () => {
+  const workspace = emptyWorkspace();
+  const batch = parseVoiceTranscript("下午三点打了百白破疫苗", now);
+  addVoiceEntries(workspace, batch, "v-batch");
+  const entryId = workspace.entries[0]!.id;
+  const vaxId = workspace.vaccinations![0]!.id;
+  workspace.recaps.push({
+    id: "r1",
+    title: "接种日",
+    entryIds: [entryId],
+    dateFrom: "2026-01-01",
+    dateTo: "2026-12-31",
+    createdAt: "2026-11-07T16:00:00Z",
+  });
+
+  removeVaccinationRecord(workspace, vaxId, { removeLinkedEntry: true });
+  assert.equal(workspace.vaccinations?.length, 0);
+  assert.equal(workspace.entries.length, 0);
+  assert.deepEqual(workspace.recaps[0]!.entryIds, []);
+
+  assert.equal(addVoiceEntries(workspace, batch, "v-batch"), 1);
+  assert.equal(workspace.vaccinations?.length, 1);
 });

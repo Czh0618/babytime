@@ -4,8 +4,11 @@ import {
   elapsedSeconds,
   feedingSideMinutes,
   formatClock,
+  isTimerPaused,
   parseActiveTimer,
   parseActiveTimers,
+  pauseTimer,
+  resumeTimer,
   startTimer,
   switchTimerSide,
   timerDraft,
@@ -202,4 +205,33 @@ test("计时显示格式", () => {
   assert.equal(formatClock(0), "00:00");
   assert.equal(formatClock(75), "01:15");
   assert.equal(formatClock(3735), "1:02:15");
+});
+
+test("亲喂计时支持暂停与恢复、持久化恢复、暂停态换边与直接生成草稿", () => {
+  const started = startTimer(at("2026-11-07T14:00:00"), "left", "b1");
+  assert.equal(isTimerPaused(started), false);
+
+  const paused = pauseTimer(started, at("2026-11-07T14:05:30"));
+  assert.equal(isTimerPaused(paused), true);
+  assert.equal(elapsedSeconds(paused, at("2026-11-07T14:20:00")), 330);
+
+  const restored = parseActiveTimer(JSON.stringify(paused))!;
+  assert.equal(isTimerPaused(restored), true);
+  assert.equal(elapsedSeconds(restored, at("2026-11-07T14:25:00")), 330);
+
+  const resumed = resumeTimer(restored, at("2026-11-07T14:25:00"));
+  assert.equal(isTimerPaused(resumed), false);
+  assert.equal(elapsedSeconds(resumed, at("2026-11-07T14:26:30")), 420);
+
+  const switchedFromPause = switchTimerSide(paused, "right", at("2026-11-07T14:15:00"));
+  assert.equal(isTimerPaused(switchedFromPause), false);
+  assert.equal(switchedFromPause.side, "right");
+  assert.deepEqual(feedingSideMinutes(switchedFromPause, at("2026-11-07T14:18:00")), {
+    left: 6,
+    right: 3,
+  });
+
+  const draftFromPause = timerDraft(paused, at("2026-11-07T14:20:00"));
+  assert.equal(draftFromPause.leftMinutes, 6);
+  assert.equal(draftFromPause.rightMinutes, undefined);
 });

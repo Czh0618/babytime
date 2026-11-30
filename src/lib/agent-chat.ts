@@ -7,26 +7,107 @@ export const MAX_CHAT_MESSAGES = 50;
 export const EXPIRED_PROPOSAL = "这条修改草稿没有确认，已作废，没有修改。";
 
 export interface AgentChatCard extends AgentCard {
-  /** 只存记录 id，内容按本机当前的记录渲染；记录删了卡片就不可点。 */
   entryId?: string;
 }
-export interface AgentMessage {
-  id: string;
-  from: "parent" | "agent";
-  text: string;
-  cards?: AgentChatCard[];
-  note?: string;
-  /** 说不清是记录还是提问时，让家长二选一。 */
-  choiceFor?: string;
-  failed?: boolean;
-  toClassic?: boolean;
-  /** 等家长确认的修改草稿；不落盘，刷新后作废。 */
-  proposal?: EditProposal;
-  edited?: boolean;
-}
+
+export type AgentMessage =
+  | {
+      kind: "parent";
+      id: string;
+      from: "parent";
+      text: string;
+    }
+  | {
+      kind: "reply";
+      id: string;
+      from: "agent";
+      text: string;
+      cards?: AgentChatCard[];
+      note?: string;
+      toClassic?: boolean;
+      edited?: boolean;
+    }
+  | {
+      kind: "choice";
+      id: string;
+      from: "agent";
+      text: string;
+      choiceFor: string;
+    }
+  | {
+      kind: "proposal";
+      id: string;
+      from: "agent";
+      text: string;
+      cards?: AgentChatCard[];
+      note?: string;
+      proposal: EditProposal;
+    }
+  | {
+      kind: "error";
+      id: string;
+      from: "agent";
+      text: string;
+      toClassic?: boolean;
+    };
+
+export type AgentMessageInput = AgentMessage extends infer T
+  ? T extends AgentMessage
+    ? Omit<T, "id">
+    : never
+  : never;
+
 export interface AgentChat {
   messages: AgentMessage[];
   turns: AskTurn[];
+}
+
+export function resolveChoiceMessage(message: AgentMessage): AgentMessage {
+  if (message.kind !== "choice") return message;
+  return {
+    kind: "reply",
+    id: message.id,
+    from: "agent",
+    text: message.text,
+  };
+}
+
+export function confirmProposalMessage(
+  message: AgentMessage,
+  cards: AgentChatCard[],
+): AgentMessage {
+  if (message.kind !== "proposal") return message;
+  return {
+    kind: "reply",
+    id: message.id,
+    from: "agent",
+    text: "已修改",
+    cards,
+    edited: true,
+  };
+}
+
+export function cancelProposalMessage(
+  message: AgentMessage,
+  expired = false,
+): AgentMessage {
+  if (message.kind !== "proposal") return message;
+  return {
+    kind: "reply",
+    id: message.id,
+    from: "agent",
+    text: expired ? EXPIRED_PROPOSAL : "已取消，没有修改。",
+  };
+}
+
+export function undoSavedMessage(message: AgentMessage): AgentMessage {
+  if (message.kind !== "reply") return message;
+  return {
+    kind: "reply",
+    id: message.id,
+    from: "agent",
+    text: message.edited ? "已撤销这次修改。" : "已撤销，没有保存。",
+  };
 }
 
 function storage(): Storage | null {
@@ -41,22 +122,110 @@ const isText = (value: unknown): value is string => typeof value === "string";
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null;
 
-/** 助手对话：按宝宝只存本机，不同步、不进备份；坏数据一律当作没有对话。 */
+function validCards(value: unknown): AgentChatCard[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) return undefined;
+  const ok = value.every(
+    (card) =>
+      isRecord(card) &&
+      isText(card.kind) &&
+      isText(card.title) &&
+      (card.detail === undefined || isText(card.detail)) &&
+      (card.entryId === undefined || isText(card.entryId)),
+  );
+  return ok ? (value as AgentChatCard[]) : undefined;
+}
+
+function normalizeAgentMessage(item: unknown): AgentMessage | null {
+  if (!isRecord(item) || !isText(item.id) || !isText(item.text)) return null;
+  if (item.kind === "proposal" || item.proposal !== undefined) return null;
+  if (item.cards !== undefined && validCards(item.cards) === undefined) return null;
+  const cards = validCards(item.cards);
+
+  if (item.kind === "parent") {
+    return item.from === "parent"
+      ? { kind: "parent", id: item.id, from: "parent", text: item.text }
+      : null;
+  }
+  if (item.kind === "error") {
+    return item.from === "agent"
+      ? {
+          kind: "error",
+          id: item.id,
+          from: "agent",
+          text: item.text,
+          ...(item.toClassic === true ? { toClassic: true } : {}),
+        }
+      : null;
+  }
+  if (item.kind === "choice") {
+    return item.from === "agent" && isText(item.choiceFor)
+      ? {
+          kind: "choice",
+          id: item.id,
+          from: "agent",
+          text: item.text,
+          choiceFor: item.choiceFor,
+        }
+      : null;
+  }
+  if (item.kind === "reply") {
+    return item.from === "agent"
+      ? {
+          kind: "reply",
+          id: item.id,
+          from: "agent",
+          text: item.text,
+          ...(cards ? { cards } : {}),
+          ...(isText(item.note) ? { note: item.note } : {}),
+          ...(item.toClassic === true ? { toClassic: true } : {}),
+          ...(item.edited === true ? { edited: true } : {}),
+        }
+      : null;
+  }
+  if (item.kind !== undefined) return null;
+
+  if (item.from === "parent") {
+    return { kind: "parent", id: item.id, from: "parent", text: item.text };
+  }
+  if (item.from !== "agent") return null;
+  if (item.failed === true) {
+    return {
+      kind: "error",
+      id: item.id,
+      from: "agent",
+      text: item.text,
+      ...(item.toClassic === true ? { toClassic: true } : {}),
+    };
+  }
+  if (isText(item.choiceFor)) {
+    return {
+      kind: "choice",
+      id: item.id,
+      from: "agent",
+      text: item.text,
+      choiceFor: item.choiceFor,
+    };
+  }
+  return {
+    kind: "reply",
+    id: item.id,
+    from: "agent",
+    text: item.text,
+    ...(cards ? { cards } : {}),
+    ...(isText(item.note) ? { note: item.note } : {}),
+    ...(item.toClassic === true ? { toClassic: true } : {}),
+    ...(item.edited === true ? { edited: true } : {}),
+  };
+}
+
 export function readAgentChat(profileId: string): AgentChat {
   try {
     const parsed: unknown = JSON.parse(storage()?.getItem(PREFIX + profileId) ?? "null");
     if (!isRecord(parsed) || !Array.isArray(parsed.messages)) return { messages: [], turns: [] };
-    const messages = parsed.messages.filter(
-      (item): item is AgentMessage =>
-        isRecord(item) &&
-        isText(item.id) &&
-        (item.from === "parent" || item.from === "agent") &&
-        isText(item.text) &&
-        !item.proposal &&
-        (item.cards === undefined ||
-          (Array.isArray(item.cards) &&
-            item.cards.every((card) => isRecord(card) && isText(card.kind) && isText(card.title)))),
-    );
+    const messages = parsed.messages
+      .map(normalizeAgentMessage)
+      .filter((item): item is AgentMessage => item !== null);
     const turns = (Array.isArray(parsed.turns) ? parsed.turns : []).filter(
       (item): item is AskTurn => isRecord(item) && isText(item.question) && isText(item.answer),
     );
@@ -69,7 +238,7 @@ export function readAgentChat(profileId: string): AgentChat {
 export function writeAgentChat(profileId: string, chat: AgentChat): void {
   const messages = chat.messages
     .slice(-MAX_CHAT_MESSAGES)
-    .map(({ proposal, ...rest }) => (proposal ? { ...rest, text: EXPIRED_PROPOSAL, note: undefined } : rest));
+    .map((message) => (message.kind === "proposal" ? cancelProposalMessage(message, true) : message));
   try {
     if (messages.length)
       storage()?.setItem(
@@ -78,11 +247,9 @@ export function writeAgentChat(profileId: string, chat: AgentChat): void {
       );
     else storage()?.removeItem(PREFIX + profileId);
   } catch {
-    // 写不进（隐私模式或空间满）就只在本次打开期间保留。
   }
 }
 
-/** 不传 id 清掉所有宝宝的对话。 */
 export function clearAgentChats(profileId?: string): void {
   try {
     const store = storage();
@@ -94,6 +261,5 @@ export function clearAgentChats(profileId?: string): void {
         );
     keys.forEach((key) => store.removeItem(key));
   } catch {
-    /* 忽略 */
   }
 }

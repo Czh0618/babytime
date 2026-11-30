@@ -12,6 +12,32 @@ import { localDate } from "./date.ts";
 import { nextDose } from "./vaccines.ts";
 import { VACCINE_BY_CODE } from "../data/vaccines-2026.ts";
 
+export function findLinkedVaccination(
+  entry: GrowthEntry,
+  vaccinations: readonly VaccinationRecord[],
+): VaccinationRecord | undefined {
+  const inputId = entry.care?.kind === "vaccination" ? entry.care.inputId : undefined;
+  if (!inputId) return undefined;
+  return vaccinations.find(
+    (item) =>
+      item.inputId === inputId &&
+      (!item.babyId || !entry.babyId || item.babyId === entry.babyId),
+  );
+}
+
+export function findLinkedVaccinationEntry(
+  vaccination: VaccinationRecord,
+  entries: readonly GrowthEntry[],
+): GrowthEntry | undefined {
+  if (!vaccination.inputId) return undefined;
+  return entries.find(
+    (entry) =>
+      entry.care?.kind === "vaccination" &&
+      entry.care.inputId === vaccination.inputId &&
+      (!entry.babyId || !vaccination.babyId || entry.babyId === vaccination.babyId),
+  );
+}
+
 export function planVaccinationRecord(
   entry: GrowthEntry,
   vaccinations: readonly VaccinationRecord[],

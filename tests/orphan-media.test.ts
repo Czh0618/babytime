@@ -16,7 +16,7 @@ test("孤儿判定：去重、只删白名单外的 id", () => {
   assert.deepEqual(orphanMediaIds(["a"], []), ["a"]);
 });
 
-test("白名单包含素材元信息、记录与候选的引用，以及刚写入还没登记的 id", () => {
+test("白名单包含素材元信息与记录引用，以及刚写入还没登记的 id；遗留候选不再阻止回收", () => {
   const workspace = emptyWorkspace();
   workspace.media = [
     { id: "m1", kind: "image", name: "a.jpg", mime: "image/jpeg", size: 10, capturedAt: "2026-11-07T09:00", theme: "sand" },
@@ -27,14 +27,11 @@ test("白名单包含素材元信息、记录与候选的引用，以及刚写�
       tag: "日常备注", milestone: false, favorite: false, mediaIds: ["m2"],
     },
   ];
-  workspace.candidates = [
-    {
-      id: "c1", mediaIds: ["m3"], title: "待整理", note: "",
-      capturedAt: "2026-11-07T09:00", origin: "upload", status: "pending",
-    },
+  (workspace as unknown as Record<string, unknown>).candidates = [
+    { id: "c1", mediaIds: ["m3"] },
   ];
-  assert.deepEqual(referencedMediaIds(workspace, ["m0"]), ["m0", "m1", "m2", "m3"]);
-  assert.deepEqual(referencedMediaIds(workspace), ["m1", "m2", "m3"]);
+  assert.deepEqual(referencedMediaIds(workspace, ["m0"]), ["m0", "m1", "m2"]);
+  assert.deepEqual(referencedMediaIds(workspace), ["m1", "m2"]);
 });
 
 test("P7.1：多图记录删掉一张，只回收那一张的原片", () => {
@@ -140,16 +137,6 @@ test("未归档素材：记录仍在用的、以及示例素材都不算；旧�
     id: "e1", title: "记录", note: "", capturedAt: "2026-11-08T09:00",
     tag: "日常片刻", milestone: false, favorite: false, mediaIds: ["m1"],
   }];
-  workspace.candidates = [
-    {
-      id: "pending", mediaIds: ["m2"], title: "待整理", note: "",
-      capturedAt: "2026-11-08T09:00", origin: "upload", status: "pending",
-    },
-    {
-      id: "dismissed", mediaIds: ["m3"], title: "不收录", note: "",
-      capturedAt: "2026-11-08T09:00", origin: "upload", status: "dismissed",
-    },
-  ];
   assert.deepEqual(unreferencedMediaIds(workspace), ["m2", "m3"]);
   assert.deepEqual(unreferencedMediaIds(emptyWorkspace()), []);
 });

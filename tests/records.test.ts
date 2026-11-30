@@ -61,7 +61,7 @@ test("清除示例不会删除真实导入或手动记录", () => {
     workspace.entries.map((entry) => entry.id),
     ["real"],
   );
-  assert.equal(workspace.candidates.length, 0);
+  assert.equal("candidates" in workspace, false);
 });
 
 test("回顾不能引用日期范围外或尚不存在的记录", () => {

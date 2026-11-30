@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { Play, Square } from "@lucide/vue";
+import { Pause, Play, Square } from "@lucide/vue";
 import {
   elapsedSeconds,
   feedingSideMinutes,
   formatClock,
+  isTimerPaused,
   type ActiveTimer,
   type TimerSide,
 } from "../domain/timer";
@@ -28,6 +29,8 @@ const emit = defineEmits<{
   manualSleep: [asleep: string, awake: string];
   start: [side: TimerSide];
   switch: [side: TimerSide];
+  pause: [];
+  resume: [];
   finish: [];
   cancel: [];
 }>();
@@ -48,23 +51,21 @@ function submitManualSleep() {
 const now = ref(Date.now());
 let ticker: ReturnType<typeof setInterval> | undefined;
 const started = computed(() => props.timer !== null);
+const paused = computed(() => Boolean(props.timer && isTimerPaused(props.timer)));
 
 function tick() {
   now.value = Date.now();
 }
 function syncTicker() {
   clearInterval(ticker);
-  // 只在计时进行时每秒刷新，避免空转；开始时先取一次真实当前时间，
-  // 否则会沿用组件挂载时的旧值，第一秒显示不出正确的 00:00。
-  if (started.value) {
+  if (started.value && !paused.value) {
     tick();
     ticker = setInterval(tick, 1000);
   }
 }
 onMounted(syncTicker);
 onBeforeUnmount(() => clearInterval(ticker));
-// 计时开始或结束时切换每秒刷新。
-watch(started, syncTicker);
+watch([started, paused], syncTicker);
 
 const elapsed = computed(() =>
   props.timer ? elapsedSeconds(props.timer, new Date(now.value)) : 0,
@@ -77,13 +78,14 @@ const runningLabel = computed(() => {
   const timer = props.timer;
   if (!timer) return "";
   const side = timer.side === "right" ? "右" : "左";
+  const prefix = paused.value ? "亲喂已暂停" : "亲喂中";
   const parts = sides.value
     ? [
         sides.value.left ? `左 ${sides.value.left} 分` : "",
         sides.value.right ? `右 ${sides.value.right} 分` : "",
       ].filter(Boolean)
     : [];
-  return `亲喂中 · ${side}侧 · ${formatTime(timer.startedAt)} 开始${parts.length ? `（${parts.join(" · ")}）` : ""}`;
+  return `${prefix} · ${side}侧 · ${formatTime(timer.startedAt)} 开始${parts.length ? `（${parts.join(" · ")}）` : ""}`;
 });
 const otherSide = computed<TimerSide>(() =>
   props.timer?.side === "left" ? "right" : "left",
@@ -158,7 +160,7 @@ const otherSide = computed<TimerSide>(() =>
       </button>
     </p>
 
-    <div class="timer-block">
+    <div class="timer-block" :data-timer-state="!timer ? 'idle' : paused ? 'paused' : 'running'">
       <div class="quick-head">
         <h2>计时</h2>
         <span v-if="!timer">亲喂分侧计时，睡觉用「记一次 / 补记一觉」</span>
@@ -183,6 +185,15 @@ const otherSide = computed<TimerSide>(() =>
         <p class="timer-clock">{{ clock }}</p>
         <p class="timer-meta">{{ runningLabel }}</p>
         <div class="timer-actions">
+          <button
+            class="button button-secondary"
+            type="button"
+            @click="paused ? emit('resume') : emit('pause')"
+          >
+            <Play v-if="paused" :size="14" aria-hidden="true" />
+            <Pause v-else :size="14" aria-hidden="true" />
+            {{ paused ? "继续" : "暂停" }}
+          </button>
           <button
             class="button button-secondary"
             type="button"

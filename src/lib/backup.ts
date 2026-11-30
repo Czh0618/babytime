@@ -46,14 +46,12 @@ export async function createBackup(
  */
 export function toLegacyBackup(backup: WorkspaceBackup): Record<string, unknown> {
   const workspace = JSON.parse(JSON.stringify(backup.workspace)) as Record<string, unknown>;
-  for (const list of [workspace.entries, workspace.candidates] as Array<
-    Array<Record<string, unknown>>
-  >)
-    for (const item of list) {
-      const ids = item.mediaIds as string[] | undefined;
-      item.mediaId = ids?.[0] ?? "";
-      delete item.mediaIds;
-    }
+  for (const item of workspace.entries as Array<Record<string, unknown>>) {
+    const ids = item.mediaIds as string[] | undefined;
+    item.mediaId = ids?.[0] ?? "";
+    delete item.mediaIds;
+  }
+  workspace.candidates = [];
   // P8 的档案字段只在新版存在：回滚用的版本 1 备份里剔除，旧版前端拿到的是旧结构。
   if (Array.isArray(workspace.profiles))
     for (const item of workspace.profiles as Array<Record<string, unknown>>)

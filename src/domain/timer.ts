@@ -9,28 +9,22 @@ import type { VoiceDraft } from "./care-types.ts";
 
 export type TimerKind = "feeding";
 export type TimerSide = "left" | "right";
+export type TimerStatus = "running" | "paused";
 
 export interface ActiveTimer {
   kind: TimerKind;
-  /** 归属的宝宝；旧计时状态没有该字段时默认归当前宝宝。 */
   babyId?: string;
-  /** 第一次开始的时间（YYYY-MM-DDTHH:mm），用作记录时间。 */
   startedAt: string;
-  /** 当前这一段开始的时间（YYYY-MM-DDTHH:mm）；换边后更新。 */
   segmentAt: string;
-  /**
-   * 当前这一段的精确起点（epoch 毫秒）。segmentAt 只精确到分钟，
-   * 单靠它算秒会把「当前分钟已过的秒数」误算成已经喂了那么久。
-   * 旧状态没有该字段时，按 segmentAt 的分钟精度回退。
-   */
   segmentStartedMs?: number;
-  /** 当前这一段在哪一侧。 */
   side: TimerSide;
-  /** 换边前已经累计的分钟。 */
+  status?: TimerStatus;
+  pausedSegmentSeconds?: number;
   accumulated?: { left: number; right: number };
 }
 
 const TIMER_SIDES: readonly TimerSide[] = ["left", "right"];
+const TIMER_STATUSES: readonly TimerStatus[] = ["running", "paused"];
 
 function validStamp(value: unknown): value is string {
   return (
@@ -60,6 +54,11 @@ export function parseActiveTimer(raw: string | null | undefined): ActiveTimer | 
   if (Date.parse(record.segmentAt) < Date.parse(record.startedAt)) return null;
   if (!TIMER_SIDES.includes(record.side as TimerSide)) return null;
   if (
+    record.status !== undefined &&
+    !TIMER_STATUSES.includes(record.status as TimerStatus)
+  )
+    return null;
+  if (
     record.babyId !== undefined &&
     (typeof record.babyId !== "string" || !record.babyId.trim())
   )
@@ -70,7 +69,14 @@ export function parseActiveTimer(raw: string | null | undefined): ActiveTimer | 
     startedAt: record.startedAt,
     segmentAt: record.segmentAt,
     side: record.side as TimerSide,
+    ...(record.status === "paused" ? { status: "paused" as const } : {}),
   };
+  if (
+    typeof record.pausedSegmentSeconds === "number" &&
+    Number.isFinite(record.pausedSegmentSeconds) &&
+    record.pausedSegmentSeconds >= 0
+  )
+    timer.pausedSegmentSeconds = record.pausedSegmentSeconds;
   // 损坏的精确起点当作旧状态忽略，不让整条计时失效。
   if (
     typeof record.segmentStartedMs === "number" &&
@@ -125,10 +131,36 @@ export function startTimer(
 }
 
 function segmentSeconds(timer: ActiveTimer, now: Date): number {
+  const paused = timer.pausedSegmentSeconds ?? 0;
+  if (timer.status === "paused") return paused;
   const start = timer.segmentStartedMs ?? Date.parse(timer.segmentAt);
   const value = (now.getTime() - start) / 1000;
-  // 时钟回拨或设备时间被改动时不给负数。
-  return Number.isFinite(value) ? Math.max(0, value) : 0;
+  return paused + (Number.isFinite(value) ? Math.max(0, value) : 0);
+}
+
+export function isTimerPaused(timer: ActiveTimer): boolean {
+  return timer.status === "paused";
+}
+
+export function pauseTimer(timer: ActiveTimer, now = new Date()): ActiveTimer {
+  if (isTimerPaused(timer)) return timer;
+  return {
+    ...timer,
+    status: "paused",
+    pausedSegmentSeconds: segmentSeconds(timer, now),
+    segmentAt: localDateTime(now),
+    segmentStartedMs: now.getTime(),
+  };
+}
+
+export function resumeTimer(timer: ActiveTimer, now = new Date()): ActiveTimer {
+  if (!isTimerPaused(timer)) return timer;
+  const { status: _status, ...rest } = timer;
+  return {
+    ...rest,
+    segmentAt: localDateTime(now),
+    segmentStartedMs: now.getTime(),
+  };
 }
 
 export function elapsedSeconds(timer: ActiveTimer, now = new Date()): number {
@@ -157,8 +189,9 @@ export function switchTimerSide(
   if (timer.side === side) return timer;
   const base = timer.accumulated ?? { left: 0, right: 0 };
   const current = segmentSeconds(timer, now) / 60;
+  const { status: _status, pausedSegmentSeconds: _paused, ...rest } = timer;
   return {
-    ...timer,
+    ...rest,
     side,
     segmentAt: localDateTime(now),
     segmentStartedMs: now.getTime(),

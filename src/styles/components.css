@@ -182,7 +182,7 @@
 }
 
 /* P9：奶黄色贴纸卡片，沿用现有布局与触控行为。 */
-.app-shell :is(.surface, .health-fold, .trend-card, .candidate-card, .voice-entry-card, .first-run-guide, .monthly-draft, .activity-card, .anniversary-card, .handoff-card) {
+.app-shell :is(.surface, .health-fold, .trend-card, .voice-entry-card, .first-run-guide, .monthly-draft, .activity-card, .anniversary-card, .handoff-card) {
   border: 2px solid var(--sticker-border);
   border-radius: var(--radius);
   box-shadow: 4px 4px 0 var(--sticker-shadow);
@@ -213,7 +213,7 @@
   --sage: #27352a; --sage-ink: #bcd7c0;
   background: var(--bg); color: var(--ink); padding: 14px; border-radius: 18px;
 }
-.app-shell .today-features[data-night="true"] :is(.surface, .health-fold, .trend-card, .candidate-card, .voice-entry-card, .first-run-guide, .monthly-draft, .activity-card, .anniversary-card, .handoff-card, .button-primary) {
+.app-shell .today-features[data-night="true"] :is(.surface, .health-fold, .trend-card, .voice-entry-card, .first-run-guide, .monthly-draft, .activity-card, .anniversary-card, .handoff-card, .button-primary) {
   border: 1px solid var(--line); box-shadow: none; transform: none; animation: none;
 }
 .app-shell .today-features[data-night="true"] * { animation: none !important; }

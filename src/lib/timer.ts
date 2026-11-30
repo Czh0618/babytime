@@ -3,12 +3,11 @@ import {
   type ActiveTimer,
 } from "../domain/timer.ts";
 
-const KEY = "babytime.activeTimer";
+export const ACTIVE_TIMER_STORAGE_KEY = "babytime.activeTimer";
 
-/** 计时状态存本机；隐私模式下写不进去时，本次会话仍可用内存里的值。 */
 export function readActiveTimers(): ActiveTimer[] {
   try {
-    return parseActiveTimers(localStorage.getItem(KEY));
+    return parseActiveTimers(localStorage.getItem(ACTIVE_TIMER_STORAGE_KEY));
   } catch {
     return [];
   }
@@ -16,9 +15,8 @@ export function readActiveTimers(): ActiveTimer[] {
 
 export function writeActiveTimers(timers: ActiveTimer[]): void {
   try {
-    if (timers.length) localStorage.setItem(KEY, JSON.stringify(timers));
-    else localStorage.removeItem(KEY);
+    if (timers.length) localStorage.setItem(ACTIVE_TIMER_STORAGE_KEY, JSON.stringify(timers));
+    else localStorage.removeItem(ACTIVE_TIMER_STORAGE_KEY);
   } catch {
-    // 写不进去也不影响当前会话的计时。
   }
 }

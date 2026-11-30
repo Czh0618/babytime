@@ -13,7 +13,7 @@ import { defaultVaccinePlan } from "./vaccines.ts";
 export const LEGACY_PROFILE_ID = "default";
 
 /** 按条同步的列表：迁移时给缺 `babyId` 的条目补上唯一宝宝的标识。 */
-const LISTS = ["media", "candidates", "entries", "recaps", "vaccinations"] as const;
+const LISTS = ["media", "entries", "recaps", "vaccinations"] as const;
 /** 同步待推清单里仍然有效的键前缀；`baby` / `vaccinePlan` / `milestone:*` 随结构变更作废。 */
 const KEY_PREFIXES = ["entry:", "vaccination:", "recap:", "media:"];
 
@@ -72,6 +72,7 @@ export function migrateProfiles(input: StoredWorkspace, idFactory: () => string)
     for (const item of workspace[key] ?? [])
       if (!item.babyId) item.babyId = home;
 
+  delete (workspace as unknown as Record<string, unknown>).candidates;
   workspace.syncDirty = (workspace.syncDirty ?? []).filter(
     (key) => key === "profiles" || KEY_PREFIXES.some((prefix) => key.startsWith(prefix)),
   );
@@ -108,7 +109,7 @@ export function legacyWorkspaceOf(workspace: Workspace): LegacyWorkspace {
     vaccinePlan,
     milestones,
     media: mine(workspace.media),
-    candidates: mine(workspace.candidates),
+    candidates: [],
     entries: mine(workspace.entries),
     recaps: mine(workspace.recaps),
     vaccinations: mine(workspace.vaccinations ?? []),

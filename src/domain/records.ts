@@ -5,6 +5,7 @@ import type {
   RecapDraft,
   Workspace,
 } from "../types.ts";
+import { findLinkedVaccination, findLinkedVaccinationEntry } from "./care-records.ts";
 import { demoWorkspace } from "./seed.ts";
 import {
   MEASURE_DECIMALS,
@@ -124,12 +125,39 @@ export function validateRecap(
   return null;
 }
 
-export function removeEntry(workspace: Workspace, id: string): void {
+export function removeEntry(
+  workspace: Workspace,
+  id: string,
+  options?: { removeLinkedVaccination?: boolean },
+): void {
+  const target = workspace.entries.find((entry) => entry.id === id);
   workspace.entries = workspace.entries.filter((entry) => entry.id !== id);
   workspace.recaps = workspace.recaps.map((recap) => ({
     ...recap,
     entryIds: recap.entryIds.filter((entryId) => entryId !== id),
   }));
+  if (options?.removeLinkedVaccination && target && workspace.vaccinations?.length) {
+    const linked = findLinkedVaccination(target, workspace.vaccinations);
+    if (linked) {
+      workspace.vaccinations = workspace.vaccinations.filter((item) => item.id !== linked.id);
+    }
+  }
+}
+
+export function removeVaccinationRecord(
+  workspace: Workspace,
+  id: string,
+  options?: { removeLinkedEntry?: boolean },
+): void {
+  const vaccinations = workspace.vaccinations ?? [];
+  const target = vaccinations.find((item) => item.id === id);
+  workspace.vaccinations = vaccinations.filter((item) => item.id !== id);
+  if (options?.removeLinkedEntry && target) {
+    const linked = findLinkedVaccinationEntry(target, workspace.entries);
+    if (linked) {
+      removeEntry(workspace, linked.id);
+    }
+  }
 }
 
 /** 把示例并入当前宝宝的工作区；已填写有效生日的资料不被覆盖。 */
@@ -140,7 +168,6 @@ export function addDemo(workspace: Workspace): void {
   const tag = <T extends { babyId?: string }>(items: T[]) =>
     items.map((item) => ({ ...item, babyId }));
   workspace.media.push(...tag(demo.media));
-  workspace.candidates.push(...tag(demo.candidates));
   workspace.entries.push(...tag(demo.entries));
   workspace.recaps.push(...tag(demo.recaps));
   const profile = workspace.profiles.find((item) => item.id === babyId);
@@ -168,9 +195,6 @@ export function removeDemo(workspace: Workspace): void {
   delete workspace.demoProfileRestorePoint;
   workspace.entries = workspace.entries.filter((entry) => !entry.demo);
   workspace.media = workspace.media.filter((media) => !media.demo);
-  workspace.candidates = workspace.candidates.filter(
-    (candidate) => candidate.origin !== "demo",
-  );
   const available = new Set(workspace.entries.map((entry) => entry.id));
   workspace.recaps = workspace.recaps
     .map((recap) => ({

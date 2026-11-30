@@ -47,7 +47,7 @@ function legacyWorkspace(): Record<string, unknown> {
   return workspace;
 }
 
-test("P7.1.1 旧本机工作区：mediaId 迁成单元素 mediaIds，旧字段删除", () => {
+test("P7.1.1 旧本机工作区：mediaId 迁成单元素 mediaIds，旧字段删除且遗留 candidates 被剥离", () => {
   const old = legacyWorkspace();
   const migrated = migrateMediaIds(old as unknown as StoredWorkspace);
   assert.deepEqual(migrated.entries.map((item) => item.mediaIds), [
@@ -55,13 +55,8 @@ test("P7.1.1 旧本机工作区：mediaId 迁成单元素 mediaIds，旧字段�
     ["demo-media-1"],
     ["demo-media-2"],
   ]);
-  assert.deepEqual(migrated.candidates.map((item) => item.mediaIds), [
-    ["demo-video-smile"],
-    ["demo-video-tummy"],
-  ]);
+  assert.equal("candidates" in migrated, false);
   assert.equal("mediaId" in migrated.entries[0]!, false);
-  assert.equal("mediaId" in migrated.candidates[0]!, false);
-  // 幂等：再迁移一次不会改变内容。
   assert.deepEqual(migrateMediaIds(migrated), migrated);
 });
 
@@ -73,7 +68,7 @@ test("P7.1.1 旧备份 JSON：版本 1 可读、输出版本 2，多图上限与
   assert.equal(backup.backupVersion, 2);
   assert.deepEqual(backup.workspace.entries[0]!.mediaIds, ["demo-media-0"]);
   assert.equal("mediaId" in backup.workspace.entries[0]!, false);
-  assert.deepEqual(backup.workspace.candidates[0]!.mediaIds, ["demo-video-smile"]);
+  assert.equal("candidates" in backup.workspace, false);
 
   // 不带封装的旧纯文字备份也走同一个归一化入口。
   const plain = parseBackup(JSON.stringify(old));
@@ -131,9 +126,10 @@ test("P7.1.3 备份往返：版本 2 与旧格式回滚互转，内嵌原片按 
 
   const legacy = toLegacyBackup(backup) as unknown as {
     backupVersion: number;
-    workspace: { entries: Array<{ mediaId?: string; mediaIds?: string[] }> };
+    workspace: { entries: Array<{ mediaId?: string; mediaIds?: string[] }>; candidates: unknown[] };
   };
   assert.equal(legacy.backupVersion, 1);
+  assert.deepEqual(legacy.workspace.candidates, []);
   assert.equal(legacy.workspace.entries[0]!.mediaId, "demo-media-0");
   assert.equal(legacy.workspace.entries[0]!.mediaIds, undefined);
   // 新版前端仍能读回旧格式（只保留第一张，符合旧版能力）。

@@ -17,7 +17,6 @@ export function emptyWorkspace(idFactory: () => string = createId): Workspace {
     ],
     activeProfileId: id,
     media: [],
-    candidates: [],
     entries: [],
     recaps: [],
     vaccinations: [],
@@ -79,7 +78,6 @@ export function demoWorkspace(): Workspace {
       milestone: false,
       demo: true,
     })),
-    candidates: [],
     recaps: [],
   };
   return workspace;

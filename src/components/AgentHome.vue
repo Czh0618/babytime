@@ -35,10 +35,15 @@ import { aiAvailable, aiErrorMessage } from "../lib/ai-service";
 import type { EditProposal } from "../domain/agent-edit";
 import { askRecords } from "../lib/ask-records";
 import {
+  cancelProposalMessage,
+  confirmProposalMessage,
   readAgentChat,
+  resolveChoiceMessage,
+  undoSavedMessage,
   writeAgentChat,
   type AgentChatCard as Card,
   type AgentMessage as Message,
+  type AgentMessageInput,
 } from "../lib/agent-chat";
 import {
   cancelBotActionApi,
@@ -151,6 +156,7 @@ const todayCards = computed(() => {
 
 interface FeedItem {
   id: string;
+  localKind?: Message["kind"];
   from: "parent" | "agent";
   text: string;
   cards?: Array<BotCard | Card>;
@@ -163,6 +169,51 @@ interface FeedItem {
   proactive?: boolean;
   action?: BotAction;
   savedMemories?: BotMemorySummary[];
+}
+
+function toLocalFeedItem(msg: Message): FeedItem {
+  switch (msg.kind) {
+    case "parent":
+      return { id: msg.id, localKind: msg.kind, from: "parent", text: msg.text };
+    case "choice":
+      return {
+        id: msg.id,
+        localKind: msg.kind,
+        from: "agent",
+        text: msg.text,
+        choiceFor: msg.choiceFor,
+      };
+    case "proposal":
+      return {
+        id: msg.id,
+        localKind: msg.kind,
+        from: "agent",
+        text: msg.text,
+        cards: msg.cards,
+        note: msg.note,
+        proposal: msg.proposal,
+      };
+    case "error":
+      return {
+        id: msg.id,
+        localKind: msg.kind,
+        from: "agent",
+        text: msg.text,
+        failed: true,
+        toClassic: msg.toClassic,
+      };
+    case "reply":
+      return {
+        id: msg.id,
+        localKind: msg.kind,
+        from: "agent",
+        text: msg.text,
+        cards: msg.cards,
+        note: msg.note,
+        toClassic: msg.toClassic,
+        edited: msg.edited,
+      };
+  }
 }
 
 function toFeedNote(msg: BotMessage): string {
@@ -205,7 +256,7 @@ const feed = computed<FeedItem[]>(() => {
     }));
     return [...todayItems, ...mapped];
   }
-  return [...todayItems, ...messages.value];
+  return [...todayItems, ...messages.value.map(toLocalFeedItem)];
 });
 
 const scrollToEnd = () =>
@@ -267,11 +318,15 @@ function clearChat() {
   lastSaved.value = undefined;
 }
 
-function push(message: Omit<Message, "id">) {
+function push(message: AgentMessageInput) {
   const id = createId();
-  messages.value.push({ ...message, id });
+  messages.value.push({ ...message, id } as Message);
   void scrollToEnd();
   return id;
+}
+
+function updateLocalMessage(id: string, transform: (message: Message) => Message) {
+  messages.value = messages.value.map((m) => (m.id === id ? transform(m) : m));
 }
 
 async function ask(text: string, edit = false) {
@@ -285,24 +340,37 @@ async function ask(text: string, edit = false) {
       edit,
     });
     if (result.usedAi || result.local) turns.push({ question: text, answer: result.text });
-    push({
-      from: "agent",
-      text: result.text,
-      cards: result.cards.map((card) => ("entry" in card ? entryCard(card.entry, card.summary) : card)),
-      proposal: result.proposal,
-      note: result.local
-        ? "本机直接算的，没有调用模型。"
-        : !result.usedAi
-          ? "固定回复，没有调用模型。"
-          : [
-              ...result.looked,
-              result.degraded ? "当前模型不支持查逐条记录，只发了按天汇总" : "",
-            ]
-              .filter(Boolean)
-              .join("；"),
-    });
+    const cards = result.cards.map((card) => ("entry" in card ? entryCard(card.entry, card.summary) : card));
+    const note = result.local
+      ? "本机直接算的，没有调用模型。"
+      : !result.usedAi
+        ? "固定回复，没有调用模型。"
+        : [
+            ...result.looked,
+            result.degraded ? "当前模型不支持查逐条记录，只发了按天汇总" : "",
+          ]
+            .filter(Boolean)
+            .join("；");
+    if (result.proposal) {
+      push({
+        kind: "proposal",
+        from: "agent",
+        text: result.text,
+        cards,
+        proposal: result.proposal,
+        note,
+      });
+    } else {
+      push({
+        kind: "reply",
+        from: "agent",
+        text: result.text,
+        cards,
+        note,
+      });
+    }
   } catch (cause) {
-    push({ from: "agent", text: aiErrorMessage(cause), failed: true, toClassic: true });
+    push({ kind: "error", from: "agent", text: aiErrorMessage(cause), toClassic: true });
   } finally {
     activity.value = { kind: "idle" };
   }
@@ -310,7 +378,7 @@ async function ask(text: string, edit = false) {
 
 async function record(text: string, drafts: VoiceDraft[]) {
   if (!canDirectSaveVoice(drafts, "local")) {
-    push({ from: "agent", text: "这条需要你核对一下再保存，已经打开确认窗口。" });
+    push({ kind: "reply", from: "agent", text: "这条需要你核对一下再保存，已经打开确认窗口。" });
     emit("voice", text);
     return;
   }
@@ -318,11 +386,12 @@ async function record(text: string, drafts: VoiceDraft[]) {
   try {
     if (await props.save(drafts, createId()))
       lastSaved.value = push({
+        kind: "reply",
         from: "agent",
         text: "已记下",
         cards: drafts.map((draft) => careCard(draft, draft.capturedAt)),
       });
-    else push({ from: "agent", text: "这次没能保存，请再试一次。", failed: true });
+    else push({ kind: "error", from: "agent", text: "这次没能保存，请再试一次。" });
   } finally {
     activity.value = { kind: "idle" };
   }
@@ -332,41 +401,28 @@ function undo(message: FeedItem) {
   if (!props.recent) return;
   emit("undo", props.recent.id);
   lastSaved.value = undefined;
-  const target = messages.value.find((m) => m.id === message.id);
-  if (target) {
-    target.text = target.edited ? "已撤销这次修改。" : "已撤销，没有保存。";
-    target.cards = undefined;
-  }
+  updateLocalMessage(message.id, undoSavedMessage);
 }
 
 async function confirmEdit(message: FeedItem) {
-  const proposal = message.proposal!;
+  const proposal = message.proposal;
+  if (!proposal) return;
   activity.value = { kind: "resolving_action", actionId: message.id, op: "confirm" };
   try {
     if (!(await props.applyEdit(proposal))) {
-      push({ from: "agent", text: "这次没能保存修改，请再试一次。", failed: true });
+      push({ kind: "error", from: "agent", text: "这次没能保存修改，请再试一次。" });
       return;
     }
-    const target = messages.value.find((m) => m.id === message.id);
-    if (target) {
-      target.proposal = undefined;
-      target.edited = true;
-      target.text = "已修改";
-      target.note = undefined;
-      target.cards = [careCard(proposal.draft.care!, proposal.draft.capturedAt)];
-      lastSaved.value = target.id;
-    }
+    const nextCards = [careCard(proposal.draft.care!, proposal.draft.capturedAt)];
+    updateLocalMessage(message.id, (target) => confirmProposalMessage(target, nextCards));
+    lastSaved.value = message.id;
   } finally {
     activity.value = { kind: "idle" };
   }
 }
 
-function cancelEdit(message: FeedItem) {
-  const target = messages.value.find((m) => m.id === message.id);
-  if (!target) return;
-  target.proposal = undefined;
-  target.text = "已取消，没有修改。";
-  target.note = undefined;
+function cancelEdit(message: Pick<FeedItem, "id">) {
+  updateLocalMessage(message.id, (target) => cancelProposalMessage(target));
 }
 
 async function submitCloud(text: string) {
@@ -506,28 +562,30 @@ async function submit() {
     await submitCloud(text);
     return;
   }
-  messages.value.forEach((m) => {
-    if (m.proposal) cancelEdit(m);
-    if (m.choiceFor) m.choiceFor = undefined;
+  messages.value = messages.value.map((m) => {
+    if (m.kind === "proposal") return cancelProposalMessage(m);
+    if (m.kind === "choice") return resolveChoiceMessage(m);
+    return m;
   });
-  push({ from: "parent", text });
+  push({ kind: "parent", from: "parent", text });
   const intent = classifyHomeInput(text);
   if (intent.kind === "ask") await ask(text);
   else if (intent.kind === "record") await record(text, intent.drafts);
   else if (intent.kind === "edit") await ask(text, true);
   else if (intent.kind === "remove")
     push({
+      kind: "reply",
       from: "agent",
       text: "不能用对话删除记录。今天的记录点上面的卡片，在详情里删除；更早的在经典模式的时间轴里。",
       toClassic: true,
     });
-  else push({ from: "agent", text: "这句是要记下来，还是想问记录？", choiceFor: text });
+  else push({ kind: "choice", from: "agent", text: "这句是要记下来，还是想问记录？", choiceFor: text });
 }
 
 function choose(message: FeedItem, action: "record" | "ask") {
-  const text = message.choiceFor!;
-  const target = messages.value.find((m) => m.id === message.id);
-  if (target) target.choiceFor = undefined;
+  const text = message.choiceFor;
+  if (!text) return;
+  updateLocalMessage(message.id, resolveChoiceMessage);
   if (action === "record") emit("voice", text);
   else void ask(text);
 }
@@ -584,6 +642,7 @@ function choose(message: FeedItem, action: "record" | "ask") {
       <div
         v-for="message in feed"
         :key="message.id"
+        :data-message-kind="message.localKind ?? (message.proactive ? 'proactive' : message.from)"
         :class="['agent-bubble', message.from, { failed: message.failed, proactive: message.proactive }]"
       >
         <span v-if="message.proactive" class="proactive-tag">主动提醒</span>
