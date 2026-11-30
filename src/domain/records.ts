@@ -1,13 +1,11 @@
 import { validRecapMeasurements } from "./recap-draft.ts";
 import type {
-  Candidate,
   EntryDraft,
   GrowthEntry,
   RecapDraft,
   Workspace,
 } from "../types.ts";
 import { demoWorkspace } from "./seed.ts";
-import { coverMediaId } from "./media-refs.ts";
 import {
   MEASURE_DECIMALS,
   MEASURE_RANGES,
@@ -98,35 +96,6 @@ export function validateEntry(
       return "片段结束时间需要大于开始时间，并且不能超过原片时长。";
   }
   return null;
-}
-
-/** 重复确认同一个候选，返回同一条记录，保留家长已保存的修改。 */
-export function confirmCandidate(
-  workspace: Workspace,
-  candidate: Candidate,
-  draft: EntryDraft,
-  id: string,
-): GrowthEntry {
-  const existing = workspace.entries.find(
-    (entry) => entry.candidateId === candidate.id,
-  );
-  if (existing) return existing;
-  const media = workspace.media.find((asset) => asset.id === coverMediaId(candidate.mediaIds));
-  const error = validateEntry(draft, media?.duration);
-  if (error) throw new Error(error);
-  const entry: GrowthEntry = {
-    ...draft,
-    title: draft.title.trim(),
-    id,
-    babyId: candidate.babyId ?? workspace.activeProfileId,
-    candidateId: candidate.id,
-    mediaIds: [...candidate.mediaIds],
-    favorite: false,
-    demo: candidate.origin === "demo",
-  };
-  workspace.entries.push(entry);
-  candidate.status = "confirmed";
-  return entry;
 }
 
 export function validateRecap(

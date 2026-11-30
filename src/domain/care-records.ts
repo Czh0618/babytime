@@ -4,13 +4,44 @@ import {
   SLEEP_KIND_LABELS,
   type CareKind,
 } from "./care-types.ts";
-import type { GrowthEntry, Workspace } from "../types.ts";
+import type { GrowthEntry, VaccinationRecord, Workspace } from "../types.ts";
 import { validateVoiceDraft, voiceDraftToEntry } from "./voice-parser.ts";
 import { validateEntry } from "./records.ts";
 import { createId } from "./id.ts";
 import { localDate } from "./date.ts";
 import { nextDose } from "./vaccines.ts";
 import { VACCINE_BY_CODE } from "../data/vaccines-2026.ts";
+
+export function planVaccinationRecord(
+  entry: GrowthEntry,
+  vaccinations: readonly VaccinationRecord[],
+  specialProgram: boolean,
+  makeId = createId,
+  now = new Date(),
+): VaccinationRecord | undefined {
+  const care = entry.care;
+  if (care?.kind !== "vaccination" || !care.vaccineCode || !care.inputId) return undefined;
+  const { vaccineCode: code, inputId } = care;
+  if (vaccinations.some((item) => item.inputId === inputId)) return undefined;
+
+  const babyId = entry.babyId;
+  const babyVaccinations = vaccinations.filter(
+    (item) => !item.babyId || !babyId || item.babyId === babyId,
+  );
+  const dose = nextDose(babyVaccinations, code, specialProgram);
+  if (dose === undefined) return undefined;
+
+  return {
+    id: makeId(),
+    ...(babyId ? { babyId } : {}),
+    code,
+    name: VACCINE_BY_CODE[code]?.name ?? care.vaccineName,
+    dose,
+    date: entry.capturedAt.slice(0, 10),
+    createdAt: now.toISOString(),
+    inputId,
+  };
+}
 
 export function addVoiceEntries(
   workspace: Workspace,
@@ -37,38 +68,18 @@ export function addVoiceEntries(
     if (error) throw new Error(error);
     const inputId = `${batchId}:${draft.id}`;
     if (existing.has(inputId)) continue;
-    const entry = voiceDraftToEntry(draft, inputId);
-    const entryError = validateEntry(entry);
+    const draftEntry = voiceDraftToEntry(draft, inputId);
+    const entryError = validateEntry(draftEntry);
     if (entryError) throw new Error(entryError);
-    additions.push({
-      ...entry,
+    const entry: GrowthEntry = {
+      ...draftEntry,
       id: makeId(),
       ...(activeBabyId ? { babyId: activeBabyId } : {}),
       favorite: false,
-    });
-    // 接种记录同时写进疫苗计划：只按当前宝宝已种剂次与特殊程序关联下一剂未种剂次。
-    if (draft.kind === "vaccination" && draft.vaccineCode) {
-      if (!vaccinations.some((item) => item.inputId === inputId)) {
-        const spec = VACCINE_BY_CODE[draft.vaccineCode];
-        const babyVaccinations = vaccinations.filter(
-          (item) => !item.babyId || !activeBabyId || item.babyId === activeBabyId,
-        );
-        // 全部剂次都记过时 nextDose 返回 undefined；回退成第 1 剂会在下一轮
-        // 同步后造出重复接种记录，所以只写成长记录，不再写接种表。
-        const dose = nextDose(babyVaccinations, draft.vaccineCode, specialProgram);
-        if (dose !== undefined)
-          vaccinations.push({
-            id: makeId(),
-            ...(activeBabyId ? { babyId: activeBabyId } : {}),
-            code: draft.vaccineCode,
-            name: spec?.name ?? draft.vaccineName,
-            dose,
-            date: draft.capturedAt.slice(0, 10),
-            createdAt: new Date().toISOString(),
-            inputId,
-          });
-      }
-    }
+    };
+    additions.push(entry);
+    const vaccination = planVaccinationRecord(entry, vaccinations, specialProgram, makeId);
+    if (vaccination) vaccinations.push(vaccination);
   }
   workspace.entries.push(...additions);
   return additions.length;

@@ -26,7 +26,6 @@ import { clipAction } from "../domain/clip";
 import {
   ENTRY_TAGS,
   MAX_ENTRY_MEDIA,
-  type Candidate,
   type EntryDraft,
   type GrowthEntry,
   type MediaAsset,
@@ -34,7 +33,6 @@ import {
 } from "../types";
 
 const props = defineProps<{
-  candidate?: Candidate;
   entry?: GrowthEntry;
   /** P7.1：按 mediaIds 顺序传入，第一张是封面。 */
   media?: MediaAsset[];
@@ -46,7 +44,7 @@ const emit = defineEmits<{
   close: [];
   save: [draft: EntryDraft, slots: MediaSlotInput[]];
 }>();
-const source = props.entry || props.candidate || props.initialDraft;
+const source = props.entry || props.initialDraft;
 const draft = reactive<EntryDraft>({
   title: source?.title || "",
   note: source?.note || "",
@@ -381,19 +379,11 @@ function handleClip(event: "play" | "timeupdate") {
 
 <template>
   <ModalDialog
-    :title="
-      entry ? '编辑这段时光' : candidate ? '留下这个瞬间' : '写下这段时光'
-    "
+    :title="entry ? '编辑这段时光' : '写下这段时光'"
     subtitle="A MEMORY TO KEEP"
     :busy="blocked"
     @close="emit('close')"
   >
-    <p v-if="candidate?.origin === 'demo'" class="sample-note">
-      示例建议 · {{ candidate.suggestion }}。识别标签仅用于演示，由你确认内容。
-    </p>
-    <p v-else-if="candidate?.suggestion" class="sample-note">
-      AI 建议 · {{ candidate.suggestion }}。标题和文字都可以改，确认后才会存档。
-    </p>
     <video
       v-if="hasVideo"
       ref="video"
@@ -872,14 +862,6 @@ function handleClip(event: "play" | "timeupdate") {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
-}
-.sample-note {
-  margin-top: 12px;
-  background: var(--sage);
-  border-radius: 11px;
-  color: var(--sage-ink);
-  font-size: 12px;
-  padding: 11px 13px;
 }
 .clip-fields {
   padding: 14px;

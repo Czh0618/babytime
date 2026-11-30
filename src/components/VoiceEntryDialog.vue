@@ -43,6 +43,14 @@ import {
   aiErrorMessage,
   aiStatus,
 } from "../lib/ai-service";
+import {
+  canParseVoiceTranscript,
+  canSaveVoiceDraftList,
+  canStartVoiceRecording,
+  initialVoiceSessionState,
+  transitionVoiceSession,
+  type VoiceSessionEvent,
+} from "../domain/voice-session";
 
 const props = defineProps<{ busy: boolean; error?: string; initialText?: string }>();
 const emit = defineEmits<{
@@ -55,41 +63,43 @@ const transcript = ref(props.initialText ?? "");
 const interim = ref("");
 const parsedSource = ref("");
 const drafts = ref<VoiceDraft[]>([]);
-const listening = ref(false);
-const stopping = ref(false);
-const starting = ref(false);
+const session = ref(initialVoiceSessionState());
 const elapsed = ref(0);
-const status = ref<"idle" | "listening" | "stopped">("idle");
 const feedback = ref("");
 const textError = ref("");
-const aiBusy = ref(false);
 const aiError = ref("");
 const aiUsed = ref(false);
 let timer: ReturnType<typeof setInterval> | undefined;
 let speech: ReturnType<typeof createBrowserSpeech>;
+let stopGraceTimer: ReturnType<typeof setTimeout> | undefined;
 let aiController: AbortController | undefined;
+
+function sendSession(event: VoiceSessionEvent) {
+  session.value = transitionVoiceSession(session.value, event);
+}
+
+const phase = computed(() => session.value.phase);
+const listening = computed(() => phase.value === "listening");
+const stopping = computed(() => phase.value === "stopping");
+const starting = computed(() => phase.value === "requesting_mic");
+const aiBusy = computed(() => phase.value === "parsing_ai");
 
 const availability = getBrowserSpeechAvailability();
 const supported = availability === "available";
 const aiReady = computed(() => aiAvailable());
 const aiModel = computed(() => aiStatus.value.model);
-const canParse = computed(
-  () =>
-    transcript.value.trim().length > 0 &&
-    !listening.value &&
-    !stopping.value &&
-    !starting.value &&
-    !aiBusy.value,
+const canStart = computed(() =>
+  canStartVoiceRecording(session.value, supported, props.busy),
 );
-const canSave = computed(
-  () =>
-    drafts.value.length > 0 &&
-    !props.busy &&
-    !aiBusy.value &&
-    !listening.value &&
-    !stopping.value &&
-    !starting.value &&
-    drafts.value.every((draft) => !validateVoiceDraft(draft)),
+const canParse = computed(() =>
+  canParseVoiceTranscript(session.value, transcript.value, props.busy),
+);
+const canSave = computed(() =>
+  canSaveVoiceDraftList(
+    session.value,
+    drafts.value.length > 0 && drafts.value.every((draft) => !validateVoiceDraft(draft)),
+    props.busy,
+  ),
 );
 const displayText = computed(() =>
   `${transcript.value}${interim.value}`.trim(),
@@ -125,13 +135,20 @@ function stopTimer() {
   timer = undefined;
 }
 
+function clearStopGrace() {
+  if (stopGraceTimer) clearTimeout(stopGraceTimer);
+  stopGraceTimer = undefined;
+}
+
 function startListening() {
-  if (stopping.value || starting.value) return;
+  if (!canStart.value) return;
   feedback.value = "";
   textError.value = "";
+  aiError.value = "";
   interim.value = "";
-  starting.value = true;
+  sendSession({ type: "REQUEST_MIC" });
   stopTimer();
+  clearStopGrace();
   elapsed.value = 0;
   speech?.destroy();
   speech = createBrowserSpeech({
@@ -142,29 +159,25 @@ function startListening() {
       } else interim.value = text;
     },
     onState: (next) => {
-      status.value = next === "listening" ? "listening" : "stopped";
-      listening.value = next === "listening";
       if (next === "listening") {
-        starting.value = false;
-        // Start the 60-second window only after the browser grants the
-        // microphone and emits `start`; an automatic continuation keeps it.
+        sendSession({ type: "SPEECH_LISTENING" });
         if (!timer) beginTimer();
       }
       if (next === "stopped") {
-        starting.value = false;
-        stopping.value = false;
+        clearStopGrace();
+        sendSession({ type: "SPEECH_STOPPED" });
         stopTimer();
         interim.value = "";
       }
     },
     onError: (error) => {
-      starting.value = false;
       feedback.value = errorMessage(error);
       if (error !== "aborted") abortListening();
+      else sendSession({ type: "ABORT_MIC" });
     },
   });
   if (!speech) {
-    starting.value = false;
+    sendSession({ type: "ABORT_MIC" });
     feedback.value =
       "这个浏览器没有可用的中文语音识别，可以使用手机键盘语音后编辑文字。";
     return;
@@ -172,46 +185,49 @@ function startListening() {
   try {
     speech.start();
   } catch {
-    starting.value = false;
+    sendSession({ type: "ABORT_MIC" });
     feedback.value = "无法开始语音识别，可以直接编辑下面的文字。";
   }
 }
 
 function stopListening() {
-  if (!speech || stopping.value || !listening.value) return;
-  stopping.value = true;
+  if (!speech || phase.value !== "listening") return;
+  sendSession({ type: "REQUEST_STOP" });
   feedback.value = "正在收尾最后一句…";
   stopTimer();
   speech.stop();
-  window.setTimeout(() => {
-    if (stopping.value) speech?.abort();
+  clearStopGrace();
+  stopGraceTimer = setTimeout(() => {
+    if (phase.value === "stopping") speech?.abort();
   }, 1200);
 }
 
 function abortListening() {
-  if (!speech) return;
-  starting.value = false;
-  stopping.value = true;
-  listening.value = false;
+  clearStopGrace();
   stopTimer();
-  speech.abort();
+  interim.value = "";
+  sendSession({ type: "ABORT_MIC" });
+  speech?.abort();
 }
 
 function stopWhenHidden() {
-  if (!document.hidden || (!listening.value && !starting.value)) return;
-  // Keep transcript and interim final text; only terminate the browser service.
-  speech?.abort();
-  listening.value = false;
-  stopping.value = true;
-  starting.value = false;
-  status.value = "stopped";
+  if (
+    !document.hidden ||
+    (phase.value !== "listening" &&
+      phase.value !== "requesting_mic" &&
+      phase.value !== "stopping")
+  )
+    return;
+  clearStopGrace();
   stopTimer();
   interim.value = "";
+  sendSession({ type: "PAGE_HIDDEN" });
+  speech?.abort();
   feedback.value = "页面已隐藏，语音输入已停止；已识别文字仍保留。";
 }
 
 function parseText() {
-  if (!canParse.value || props.busy) return;
+  if (!canParse.value) return;
   textError.value = "";
   aiError.value = "";
   aiUsed.value = false;
@@ -224,13 +240,12 @@ function parseText() {
       "没有整理出明确事件，可以继续编辑原话，或保存为日常备注。";
 }
 
-/** AI 只负责把原话拆成草稿，落库前仍要家长逐条确认。 */
 async function parseWithAI() {
-  if (!canParse.value || aiBusy.value || !aiReady.value) return;
+  if (!canParse.value || !aiReady.value) return;
   textError.value = "";
   aiError.value = "";
   const source = transcript.value;
-  aiBusy.value = true;
+  sendSession({ type: "START_AI_PARSE" });
   aiController = new AbortController();
   try {
     const raw = await aiChat(
@@ -246,7 +261,7 @@ async function parseWithAI() {
     aiError.value = aiErrorMessage(error);
   } finally {
     aiController = undefined;
-    aiBusy.value = false;
+    sendSession({ type: "FINISH_AI_PARSE" });
   }
 }
 
@@ -408,8 +423,7 @@ onMounted(() => document.addEventListener("visibilitychange", stopWhenHidden));
 onBeforeUnmount(() => {
   document.removeEventListener("visibilitychange", stopWhenHidden);
   aiController?.abort();
-  starting.value = false;
-  stopListening();
+  clearStopGrace();
   speech?.destroy();
   stopTimer();
 });
@@ -425,12 +439,12 @@ onBeforeUnmount(() => {
     <p class="voice-lead">
       例如：“下午三点十分喂了九十毫升奶，四点换了尿布，五点睡着了。”
     </p>
-    <div class="voice-controls">
+    <div class="voice-controls" :data-voice-phase="phase">
       <button
         v-if="!listening && !stopping && !starting"
         class="voice-button"
         type="button"
-        :disabled="busy || !supported"
+        :disabled="!canStart"
         @click="startListening"
       >
         <Mic :size="21" />开始说
@@ -465,7 +479,7 @@ onBeforeUnmount(() => {
         v-if="!listening && !stopping && !starting && transcript"
         class="button button-ghost"
         type="button"
-        :disabled="busy || !supported"
+        :disabled="!canStart"
         @click="startListening"
       >
         <RotateCcw :size="16" />再说一次
@@ -517,13 +531,13 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <span
-        v-if="status === 'stopped' && transcript && !stopping"
+        v-if="session.hasStoppedOnce && phase === 'idle' && transcript"
         class="muted"
         >已停止，可以确认文字再整理</span
       >
     </div>
     <p v-if="!aiReady" class="ai-hint">
-      想用 AI 拆长句，先到「家庭 → AI 辅助整理 → 设置」填入模型服务；没配置时语音一律用本机规则整理。
+      想用 AI 拆长句，先到「我的 → AI 辅助整理 → 设置」填入模型服务；没配置时语音一律用本机规则整理。
     </p>
     <p v-else class="ai-hint">
       当前使用 {{ aiModel }}。AI 只收到上面的文字，不会收到录音、照片或视频；时间不明确时会请你确认。

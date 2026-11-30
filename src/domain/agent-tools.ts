@@ -134,10 +134,18 @@ function queryRecords(args: Record<string, unknown>, context: AgentToolContext):
   if (!AGENT_KINDS.includes(kind)) return fail("只能查 feeding、sleep、diaper、measurement。");
   const now = context.now ?? new Date();
   const today = localDate(now);
+  if (args.to !== undefined && args.to !== "" && (typeof args.to !== "string" || !DATE.test(args.to) || Number.isNaN(Date.parse(args.to)))) {
+    return fail("to 日期格式需要写成 YYYY-MM-DD。");
+  }
+  if (args.from !== undefined && args.from !== "" && (typeof args.from !== "string" || !DATE.test(args.from) || Number.isNaN(Date.parse(args.from)))) {
+    return fail("from 日期格式需要写成 YYYY-MM-DD。");
+  }
   const to = typeof args.to === "string" && DATE.test(args.to) ? args.to : today;
   let from = typeof args.from === "string" && DATE.test(args.from) ? args.from : undefined;
   if (from && from > to) return fail("from 不能晚于 to。");
-  if (from && from < shiftDate(to, -MAX_SPAN_DAYS)) from = shiftDate(to, -MAX_SPAN_DAYS);
+  const earliest = shiftDate(to, -MAX_SPAN_DAYS);
+  const clampedFrom = Boolean(from && from < earliest);
+  if (clampedFrom) from = earliest;
   const matched = (kind === "sleep" ? sleepRows(context.entries, now) : entryRows(kind, context.entries))
     .filter((found) => {
       const day = found.at.slice(0, 10);
@@ -155,7 +163,7 @@ function queryRecords(args: Record<string, unknown>, context: AgentToolContext):
     return { ...(ref ? { ref } : {}), at: found.at.slice(0, 16), ...found.fields };
   });
   const build = () => JSON.stringify({
-    kind, ...(from ? { from } : {}), to, total: matched.length,
+    kind, ...(from ? { from } : {}), ...(clampedFrom ? { clampedFrom: true } : {}), to, total: matched.length,
     records: rows.slice(0, limit),
     ...(matched.length > limit ? { truncated: true } : {}),
   });

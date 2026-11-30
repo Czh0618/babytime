@@ -71,18 +71,6 @@
   background: var(--tint);
   font-weight: 500;
 }
-.nav-count {
-  margin-left: auto;
-  display: grid;
-  place-items: center;
-  border-radius: 99px;
-  min-width: 19px;
-  height: 19px;
-  padding: 0 5px;
-  background: var(--accent);
-  color: var(--on-accent);
-  font-size: var(--font-xs);
-}
 .sidebar-add {
   margin-top: 8px;
 }
@@ -238,7 +226,7 @@
     left: 0;
     right: 0;
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 4px;
     z-index: 10;
     padding: 9px max(12px, calc((100% - 560px) / 2))
@@ -260,15 +248,6 @@
   .app-nav a svg {
     width: 20px;
     height: 20px;
-  }
-  .nav-count {
-    position: absolute;
-    top: 1px;
-    left: calc(50% + 7px);
-    margin: 0;
-    min-width: 16px;
-    height: 16px;
-    font-size: var(--font-xs);
   }
   .content {
     padding: 0;

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseVoiceTranscript } from "../src/domain/voice-parser.ts";
-import { addVoiceEntries } from "../src/domain/care-records.ts";
+import { parseVoiceTranscript, voiceDraftToEntry } from "../src/domain/voice-parser.ts";
+import { addVoiceEntries, planVaccinationRecord } from "../src/domain/care-records.ts";
 import { emptyWorkspace } from "../src/domain/seed.ts";
 import { VACCINE_BY_CODE } from "../src/data/vaccines-2026.ts";
 import { buildVaccineIcs, icsFileName } from "../src/lib/ics.ts";
@@ -41,6 +41,30 @@ test("确认接种草稿时同时写进疫苗计划，并按下一剂关联", ()
   // 重复保存同一批次不会重复写接种记录。
   addVoiceEntries(workspace, second, "v2");
   assert.equal(workspace.vaccinations!.length, 2);
+});
+
+test("接种规划保留批次关联、使用确认时间，且重复规划不会再生成一剂", () => {
+  const [draft] = parseVoiceTranscript("下午三点打了百白破疫苗", now);
+  const entry = {
+    ...voiceDraftToEntry(draft!, "batch-1"),
+    id: "entry-1",
+    babyId: "b1",
+    favorite: false,
+  };
+  const confirmedAt = new Date("2026-11-09T10:00:00.000Z");
+  const planned = planVaccinationRecord(entry, [], false, () => "vax-1", confirmedAt);
+  assert.ok(planned);
+  assert.deepEqual(planned, {
+    id: "vax-1",
+    babyId: "b1",
+    code: "DTaP",
+    name: "百白破疫苗",
+    dose: 1,
+    date: "2026-11-07",
+    createdAt: confirmedAt.toISOString(),
+    inputId: "batch-1",
+  });
+  assert.equal(planVaccinationRecord(entry, [planned], false), undefined);
 });
 
 test("多宝宝与乙肝特殊程序：语音录入疫苗只按当前宝宝的接种记录与特殊程序推算下一剂", () => {

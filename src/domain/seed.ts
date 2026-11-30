@@ -79,47 +79,8 @@ export function demoWorkspace(): Workspace {
       milestone: false,
       demo: true,
     })),
-    candidates: [
-      {
-        id: "demo-smile",
-        mediaIds: ["demo-video-smile"],
-        title: "这一刻，你的小小笑脸",
-        suggestion: "疑似互动微笑",
-        note: "想把你的小小笑脸，留给以后的我们。",
-        capturedAt: before(1, 17, 24),
-        start: 8,
-        end: 16,
-        origin: "demo",
-        status: "pending",
-      },
-      {
-        id: "demo-tummy",
-        mediaIds: ["demo-video-tummy"],
-        title: "趴着看世界的片刻",
-        suggestion: "疑似抬头片段",
-        note: "今天也在认真地看这个世界。",
-        capturedAt: before(2, 10, 18),
-        start: 12,
-        end: 20,
-        origin: "demo",
-        status: "pending",
-      },
-    ],
+    candidates: [],
     recaps: [],
   };
-  workspace.media.push(
-    ...workspace.candidates.map((candidate, i) => ({
-      id: candidate.mediaIds[0]!,
-      kind: "video" as const,
-      name: `IMG_DEMO_${i + 1}.MOV`,
-      mime: "video/quicktime",
-      size: 0,
-      capturedAt: candidate.capturedAt,
-      duration: 28,
-      demo: true,
-      theme: themes[i]!,
-      previewable: false,
-    })),
-  );
   return workspace;
 }

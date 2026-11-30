@@ -236,7 +236,15 @@ function startCreating() {
     dateTo.value = sortedEntries.value[0]?.capturedAt.slice(0, 10) ?? "";
 }
 
+watch(
+  () => props.error,
+  (err) => {
+    if (err) pendingCreate.value = null;
+  },
+);
+
 function cancelCreating() {
+  pendingCreate.value = null;
   draftMeasurements.value = undefined;
   creating.value = false;
   notice.value = "";

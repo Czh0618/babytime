@@ -89,8 +89,8 @@ export function createBrowserSpeech(
   recognition.interimResults = true;
   recognition.maxAlternatives = 1;
 
-  let active = false;
-  let acceptResults = false;
+  type SpeechEnginePhase = "idle" | "starting" | "listening" | "draining" | "destroyed";
+  let phase: SpeechEnginePhase = "idle";
   let restartTimer: ReturnType<typeof setTimeout> | undefined;
 
   const stopTimer = () => {
@@ -98,13 +98,21 @@ export function createBrowserSpeech(
     restartTimer = undefined;
   };
 
+  const emitStoppedOnce = () => {
+    if (phase === "idle" || phase === "destroyed") return;
+    phase = "idle";
+    stopTimer();
+    callbacks.onState("stopped");
+  };
+
   recognition.onstart = () => {
-    if (!active) return;
+    if (phase !== "starting" && phase !== "listening") return;
+    phase = "listening";
     callbacks.onState("listening");
   };
 
   recognition.onresult = (event) => {
-    if (!acceptResults) return;
+    if (phase !== "starting" && phase !== "listening" && phase !== "draining") return;
     let finalText = "";
     let interimText = "";
     for (
@@ -122,44 +130,44 @@ export function createBrowserSpeech(
   };
 
   recognition.onerror = (event) => {
+    if (phase === "idle" || phase === "destroyed") return;
     const error = (event.error ?? "unknown") as BrowserSpeechError;
-    // Any service error ends this generation. Otherwise `onend` could restart
-    // forever after a network/permission failure and keep prompting the user.
-    active = false;
-    acceptResults = false;
+    phase = "draining";
     stopTimer();
     if (error !== "aborted") callbacks.onError(error);
   };
 
   recognition.onend = () => {
-    if (!active) {
-      acceptResults = false;
-      callbacks.onState("stopped");
+    if (phase === "destroyed" || phase === "idle") return;
+    if (phase === "draining") {
+      emitStoppedOnce();
       return;
     }
-    // Mobile Chromium may end a continuous session after a short pause. Restart
-    // the same generation without creating a second recognizer or losing text.
     stopTimer();
     restartTimer = setTimeout(() => {
-      if (!active) return;
+      if (phase !== "starting" && phase !== "listening") return;
       try {
         recognition.start();
       } catch {
-        /* an already-started service will emit its own events */
+        emitStoppedOnce();
       }
     }, 120);
   };
 
   return {
     start() {
-      active = true;
-      acceptResults = true;
+      if (phase === "destroyed") return;
       stopTimer();
+      if (phase === "draining") {
+        try {
+          recognition.abort();
+        } catch {}
+      }
+      phase = "starting";
       try {
         recognition.start();
       } catch (error) {
-        active = false;
-        acceptResults = false;
+        phase = "idle";
         callbacks.onError(
           error instanceof DOMException &&
             ["NotAllowedError", "SecurityError"].includes(error.name)
@@ -170,28 +178,26 @@ export function createBrowserSpeech(
       }
     },
     stop() {
-      active = false;
+      if (phase !== "starting" && phase !== "listening") return;
+      phase = "draining";
       stopTimer();
       try {
         recognition.stop();
       } catch {
-        callbacks.onState("stopped");
+        emitStoppedOnce();
       }
     },
     abort() {
-      active = false;
-      acceptResults = false;
+      if (phase === "idle" || phase === "destroyed") return;
+      phase = "idle";
       stopTimer();
       try {
         recognition.abort();
-      } catch {
-        /* recognition can already be closed */
-      }
+      } catch {}
       callbacks.onState("stopped");
     },
     destroy() {
-      active = false;
-      acceptResults = false;
+      phase = "destroyed";
       stopTimer();
       recognition.onstart = null;
       recognition.onend = null;
@@ -199,9 +205,7 @@ export function createBrowserSpeech(
       recognition.onerror = null;
       try {
         recognition.abort();
-      } catch {
-        /* already closed */
-      }
+      } catch {}
     },
   };
 }

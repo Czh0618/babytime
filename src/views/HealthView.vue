@@ -326,7 +326,7 @@ function toggleSpecial(event: Event) {
     </div>
 
     <div v-if="!baby.birthDate" class="notice" role="status">
-      还没有填写出生日期，无法推算接种时间。<a href="#family">去家庭页填写</a>
+      还没有填写出生日期，无法推算接种时间。<a href="#family">去「我的」页填写</a>
     </div>
 
     <!-- 折叠后这一行就是页面重点：只列近期真正需要留意的事项。 -->
@@ -651,7 +651,7 @@ function toggleSpecial(event: Event) {
         原文百分位为 P3 / P10 / P25 / P50 / P75 / P90 / P97。BMI 不单独存储，
         由同一天的体重与身高派生（2 岁以下按身长、2 岁起按身高计算）。
         这里只描述区间，不做发育判断，也不写超重或肥胖，具体请以医生为准。
-        早产宝宝把预产期填在家庭页后，横轴会用矫正月龄。
+        早产宝宝把预产期填在「我的」页后，横轴会用矫正月龄。
       </p>
       </div>
     </HealthFold>

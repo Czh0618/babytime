@@ -11,3 +11,4 @@ docs/TASKS.md
 # 本地工具目录：worktree 与 CodeGraph 索引
 .claude/worktrees/
 .codegraph/
+.vscode/

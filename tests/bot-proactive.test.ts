@@ -1,0 +1,143 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { openStore } from "../server/sync.ts";
+import { openBotStore } from "../server/bot/store.ts";
+import { isQuietHours, normalizeRuleConfig, runProactiveTick } from "../server/bot/proactive.ts";
+
+test("夜间免打扰窗口判断支持跨午夜与同日区间", () => {
+  assert.equal(isQuietHours(new Date(2026, 10, 29, 23, 0), "22:00", "07:00"), true);
+  assert.equal(isQuietHours(new Date(2026, 10, 29, 6, 59), "22:00", "07:00"), true);
+  assert.equal(isQuietHours(new Date(2026, 10, 29, 7, 0), "22:00", "07:00"), false);
+  assert.equal(isQuietHours(new Date(2026, 10, 29, 21, 59), "22:00", "07:00"), false);
+  assert.equal(isQuietHours(new Date(2026, 10, 29, 13, 30), "13:00", "14:00"), true);
+});
+
+test("主动管家触发日报、交接摘要、疫苗提醒、长睡眠防忘关与幂等去重", async () => {
+  const store = openStore(":memory:");
+  const botStore = openBotStore(store.db);
+  store.push({
+    deviceId: "app-1",
+    records: [
+      {
+        kind: "entry",
+        id: "e1",
+        payload: {
+          id: "e1",
+          babyId: "b1",
+          title: "配方奶 120 ml",
+          note: "",
+          capturedAt: "2026-11-29T08:00",
+          tag: "喂奶",
+          milestone: false,
+          favorite: false,
+          care: { kind: "feeding", feedingMethod: "bottle-formula", amountMl: 120, sourceText: "120" },
+        },
+      },
+      {
+        kind: "entry",
+        id: "e-sleep",
+        payload: {
+          id: "e-sleep",
+          babyId: "b1",
+          title: "睡着了",
+          note: "",
+          capturedAt: "2026-11-29T10:00",
+          tag: "睡眠",
+          milestone: false,
+          favorite: false,
+          care: { kind: "sleep", sleepState: "asleep", sourceText: "睡着" },
+        },
+      },
+    ],
+    singletons: {
+      profiles: [{ id: "b1", name: "小满", birthDate: "2026-07-13" }],
+    },
+  });
+
+  const quietNow = new Date(2026, 10, 29, 22, 30);
+  const quietRun = await runProactiveTick({ botStore, loadData: store.botData }, quietNow);
+  assert.equal(quietRun.length, 0);
+
+  const eveningNow = new Date(2026, 10, 29, 21, 5);
+  const firstRun = await runProactiveTick({ botStore, loadData: store.botData }, eveningNow);
+  assert.equal(firstRun.length, 4);
+  const digest = firstRun.find((m) => m.meta.ruleKind === "daily_digest");
+  assert.ok(digest);
+  assert.match(digest.content, /120 ml/);
+  assert.equal(digest.meta.usedAi, false);
+
+  const secondRun = await runProactiveTick({ botStore, loadData: store.botData }, eveningNow);
+  assert.equal(secondRun.length, 0);
+
+  assert.equal(botStore.unreadByBaby().b1, 4);
+  store.close();
+});
+
+test("并发巡检不重复推送，且单通道异常不阻断其他通道", async () => {
+  const store = openStore(":memory:");
+  const botStore = openBotStore(store.db);
+  store.push({
+    deviceId: "app-1",
+    records: [
+      {
+        kind: "entry",
+        id: "e1",
+        payload: {
+          id: "e1",
+          babyId: "b1",
+          title: "配方奶 120 ml",
+          note: "",
+          capturedAt: "2026-11-29T08:00",
+          tag: "喂奶",
+          milestone: false,
+          favorite: false,
+          care: { kind: "feeding", feedingMethod: "bottle-formula", amountMl: 120, sourceText: "120" },
+        },
+      },
+    ],
+    singletons: { profiles: [{ id: "b1", name: "小满", birthDate: "2026-07-13" }] },
+  });
+
+  let delivered = 0;
+  const channels = [
+    {
+      name: "broken",
+      async handleReply() {},
+      async sendProactive() {
+        throw new Error("channel down");
+      },
+    },
+    {
+      name: "ok",
+      async handleReply() {},
+      async sendProactive() {
+        delivered++;
+      },
+    },
+  ];
+
+  const eveningNow = new Date(2026, 10, 29, 21, 5);
+  const [r1, r2] = await Promise.all([
+    runProactiveTick({ botStore, loadData: store.botData, channels }, eveningNow),
+    runProactiveTick({ botStore, loadData: store.botData, channels }, eveningNow),
+  ]);
+  const digests = [...r1, ...r2].filter((m) => m.meta.ruleKind === "daily_digest");
+  assert.equal(digests.length, 1);
+  assert.equal(digests[0]!.meta.local, true);
+  assert.ok(delivered >= 1);
+
+  const after = await runProactiveTick({ botStore, loadData: store.botData }, eveningNow);
+  assert.equal(after.length, 0);
+
+  const normalized = normalizeRuleConfig("daily_digest", {
+    hour: "" as unknown as number,
+    minute: 99,
+    quietStart: "invalid",
+    quietEnd: "06:30",
+  });
+  assert.equal(normalized.hour, 21);
+  assert.equal(normalized.minute, 59);
+  assert.equal(normalized.quietStart, "22:00");
+  assert.equal(normalized.quietEnd, "06:30");
+  store.close();
+});

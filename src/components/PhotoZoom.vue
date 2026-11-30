@@ -13,10 +13,10 @@ const open = ref(false);
 const failed = ref(false);
 const loading = ref(false);
 const activeSrc = ref("");
+let showSeq = 0;
 
 async function show() {
-  // iOS Safari 点按钮不会让按钮获得焦点；先手动聚焦，
-  // 关闭大图时焦点回到这里，而不是跳回输入框弹出键盘。
+  const seq = ++showSeq;
   trigger.value?.focus({ preventScroll: true });
   failed.value = false;
   activeSrc.value = props.src ?? "";
@@ -26,13 +26,19 @@ async function show() {
   if (props.media && !props.media.url) {
     loading.value = true;
     try {
-      activeSrc.value = await ensureRemoteOriginal(props.media);
+      const url = await ensureRemoteOriginal(props.media);
+      if (seq === showSeq && open.value) activeSrc.value = url;
     } catch {
-      // 取不到原片就退回缩略图，仍然可以看，不弹错误打断操作。
     } finally {
-      loading.value = false;
+      if (seq === showSeq) loading.value = false;
     }
   }
+}
+
+function handleClose() {
+  showSeq++;
+  loading.value = false;
+  open.value = false;
 }
 </script>
 
@@ -51,20 +57,22 @@ async function show() {
       class="photo-viewer"
       :aria-label="label || '照片大图'"
       @click="dialog?.close()"
-      @close="open = false"
+      @close="handleClose"
     >
       <p v-if="failed" class="viewer-error">
         原图暂时打不开，可以关闭后重试。
       </p>
+      <template v-else-if="activeSrc">
+        <img
+          :src="activeSrc"
+          :alt="label || '照片大图'"
+          @error="failed = true"
+        />
+        <span v-if="loading" class="viewer-badge" role="status">正在取回高清原图…</span>
+      </template>
       <p v-else-if="loading" class="viewer-hint" role="status">
         正在取回原图…
       </p>
-      <img
-        v-else-if="activeSrc"
-        :src="activeSrc"
-        :alt="label || '照片大图'"
-        @error="failed = true"
-      />
       <p v-else class="viewer-error">这张照片暂时没有可显示的画面。</p>
       <!-- 点击冒泡到 dialog 关闭；按钮主要给读屏和键盘一个明确的关闭入口 -->
       <button
@@ -129,6 +137,16 @@ async function show() {
   font-size: 14px;
   text-align: center;
   margin: 0;
+}
+.viewer-badge {
+  position: absolute;
+  top: calc(env(safe-area-inset-top) + 16px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: #1d1915cc;
+  font-size: 12px;
 }
 .viewer-close {
   position: absolute;

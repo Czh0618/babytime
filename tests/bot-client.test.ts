@@ -1,0 +1,193 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import { deleteBotMemoryApi, sendBotChat } from "../src/lib/bot-service.ts";
+
+function enableSync(t: TestContext, sessionStorage?: Pick<Storage, "getItem" | "setItem" | "removeItem">) {
+  const settings = new Map([["babytime.sync", JSON.stringify({ enabled: true, key: "test-family-key" })]]);
+  const globals = {
+    window: { isSecureContext: true, sessionStorage },
+    localStorage: {
+      getItem: (key: string) => settings.get(key) ?? null,
+    },
+  };
+  for (const [name, value] of Object.entries(globals)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, name, previous);
+      else Reflect.deleteProperty(globalThis, name);
+    });
+  }
+  return settings;
+}
+
+test("家庭助手复用此设备的模型，API 密钥仅发给模型服务，暂停后按规则发送", async (t) => {
+  const settings = enableSync(t);
+  const model = { baseUrl: "https://models.example.test/v1", apiKey: "private-ai-key", model: "family-model", enabled: true };
+  settings.set("babytime.aiService", JSON.stringify(model));
+  const messages = [{ role: "user", content: "整理今天的照护情况" }];
+  const syncRequests: Array<Record<string, unknown>> = [];
+  let modelCalls = 0;
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    const payload = JSON.parse(String(init.body));
+    const authorization = new Headers(init.headers).get("authorization");
+    if (url === "/sync/bot/chat") {
+      assert.equal(authorization, "Bearer test-family-key");
+      assert.doesNotMatch(JSON.stringify(payload), /private-ai-key|models\.example\.test|family-model/);
+      syncRequests.push(payload);
+      if (payload.useClientModel && !payload.modelResponse) {
+        return Response.json({ modelRequest: { id: "round-a", messages, tools: [] } });
+      }
+      return Response.json({ syncNow: null });
+    }
+    assert.equal(url, `${model.baseUrl}/chat/completions`);
+    assert.equal(authorization, `Bearer ${model.apiKey}`);
+    assert.equal(payload.model, model.model);
+    assert.deepEqual(payload.messages, messages);
+    modelCalls++;
+    return Response.json({ choices: [{ message: { content: "照护摘要" } }] });
+  });
+
+  await sendBotChat("baby-settings", "整理今天的照护情况");
+  assert.equal(syncRequests[0]?.useClientModel, true);
+  assert.equal(syncRequests[1]?.requestId, syncRequests[0]?.requestId);
+  assert.deepEqual(syncRequests[1]?.modelResponse, { id: "round-a", reply: { content: "照护摘要", toolCalls: [] } });
+
+  settings.set("babytime.aiService", JSON.stringify({ ...model, enabled: false }));
+  await sendBotChat("baby-settings", "刚换了尿布");
+  assert.equal(syncRequests[2]?.useClientModel, undefined);
+  assert.equal(modelCalls, 1);
+});
+
+test("发送结果未知时复用请求标识，成功后再次发送同文使用新标识", async (t) => {
+  enableSync(t);
+  const sent: Array<{ babyId: string; text: string; requestId: string }> = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    sent.push(JSON.parse(String(init.body)));
+    if (sent.length === 1) throw new TypeError("连接中断");
+    return Response.json({ syncNow: null });
+  });
+
+  await assert.rejects(sendBotChat("baby-retry", "刚刚喝奶 80 毫升"), /连不上/);
+  await sendBotChat("baby-retry", "现在几点");
+  await sendBotChat("another-baby", "刚刚喝奶 80 毫升");
+  await sendBotChat("baby-retry", "刚刚喝奶 80 毫升");
+  await sendBotChat("baby-retry", "刚刚喝奶 80 毫升");
+
+  assert.ok(sent[0]?.requestId);
+  assert.notEqual(sent[1]?.requestId, sent[0].requestId);
+  assert.notEqual(sent[2]?.requestId, sent[0].requestId);
+  assert.deepEqual(sent[3], sent[0]);
+  assert.ok(sent[4]?.requestId);
+  assert.notEqual(sent[4].requestId, sent[0].requestId);
+});
+
+test("云端对话使用 50 秒超时，包含接收响应正文的时间", async (t) => {
+  enableSync(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let signal: AbortSignal | undefined;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    signal = init.signal ?? undefined;
+    const body = new ReadableStream({
+      start(controller) {
+        signal?.addEventListener("abort", () => controller.error(signal?.reason), { once: true });
+      },
+    });
+    return new Response(body);
+  });
+
+  const request = sendBotChat("baby-timeout", "今天喂了几次奶");
+  const rejected = assert.rejects(request, /超时/);
+  await Promise.resolve();
+  assert.ok(signal);
+
+  t.mock.timers.tick(49_999);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(signal.aborted, true);
+  await rejected;
+});
+
+test("同一个标签页刷新后可重试未知结果，浏览器只暂存摘要和请求标识", async (t) => {
+  const persisted = new Map<string, string>();
+  enableSync(t, {
+    getItem: (key) => persisted.get(key) ?? null,
+    setItem: (key, value) => { persisted.set(key, value); },
+    removeItem: (key) => { persisted.delete(key); },
+  });
+  const sent: Array<{ requestId: string }> = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    sent.push(JSON.parse(String(init.body)));
+    if (sent.length === 1) throw new TypeError("连接中断");
+    return Response.json({ syncNow: null });
+  });
+  const text = "刚刚喝奶 90 毫升";
+  await assert.rejects(sendBotChat("baby-session", text));
+  assert.equal(persisted.size, 1);
+  assert.equal(JSON.parse([...persisted.values()][0]!).requestId, sent[0]!.requestId);
+  assert.match([...persisted.keys()][0]!, /^babytime\.bot\.pending\.[a-f0-9]{64}$/);
+
+  const reloadedUrl = new URL("../src/lib/bot-service.ts?reloaded", import.meta.url);
+  const reloaded: typeof import("../src/lib/bot-service.ts") = await import(reloadedUrl.href);
+  await reloaded.sendBotChat("baby-session", text);
+  assert.deepEqual(sent[1], sent[0]);
+  assert.equal(persisted.size, 0);
+});
+
+test("模型回复发出后如果结果未知，刷新再遇断网也会提示重试同一条消息", async (t) => {
+  const persisted = new Map<string, string>();
+  const settings = enableSync(t, {
+    getItem: (key) => persisted.get(key) ?? null,
+    setItem: (key, value) => { persisted.set(key, value); },
+    removeItem: (key) => { persisted.delete(key); },
+  });
+  settings.set("babytime.aiService", JSON.stringify({
+    baseUrl: "https://models.example.test/v1", apiKey: "test-ai-key", model: "test-model", enabled: true,
+  }));
+  const sent: Array<{ requestId: string; modelResponse?: unknown }> = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url.startsWith("https://models.example.test/")) {
+      return Response.json({ choices: [{ message: { content: "记好了" } }] });
+    }
+    sent.push(JSON.parse(String(init.body)));
+    if (sent.length === 1) return Response.json({ modelRequest: { id: "a", messages: [], tools: [] } });
+    if (sent.length < 4) throw new TypeError("连接中断");
+    return Response.json({ syncNow: null });
+  });
+
+  const text = "刚喝了 90 毫升奶";
+  await assert.rejects(sendBotChat("baby-model-retry", text), /重试同一条消息/);
+  assert.ok(sent[1]?.modelResponse);
+  assert.doesNotMatch([...persisted.values()].join(""), /记好了|test-ai-key|刚喝了/);
+  const reloadedUrl = new URL("../src/lib/bot-service.ts?model-retry", import.meta.url);
+  const reloaded: typeof import("../src/lib/bot-service.ts") = await import(reloadedUrl.href);
+  await assert.rejects(reloaded.sendBotChat("baby-model-retry", text), /重试同一条消息/);
+  await reloaded.sendBotChat("baby-model-retry", text);
+  assert.deepEqual(sent.map((request) => request.requestId), Array(4).fill(sent[0]?.requestId));
+  assert.equal(persisted.size, 0);
+});
+
+test("服务端 4xx 拒绝时清理暂存标识，业务 404 透传服务端错误信息", async (t) => {
+  const persisted = new Map<string, string>();
+  enableSync(t, {
+    getItem: (key) => persisted.get(key) ?? null,
+    setItem: (key, value) => { persisted.set(key, value); },
+    removeItem: (key) => { persisted.delete(key); },
+  });
+  const sent: Array<{ requestId: string }> = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url.includes("/sync/bot/memories/")) {
+      return Response.json({ error: "找不到这条记忆。" }, { status: 404 });
+    }
+    sent.push(JSON.parse(String(init.body)));
+    if (sent.length === 1) return Response.json({ error: "请求参数不正确。" }, { status: 400 });
+    return Response.json({ syncNow: null });
+  });
+
+  await assert.rejects(sendBotChat("baby-4xx", "喝奶 100ml"), /请求参数不正确/);
+  assert.equal(persisted.size, 0);
+  await sendBotChat("baby-4xx", "喝奶 100ml");
+  assert.notEqual(sent[1]?.requestId, sent[0]?.requestId);
+
+  await assert.rejects(deleteBotMemoryApi("missing-id"), /找不到这条记忆/);
+});

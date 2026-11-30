@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { Sparkles } from "@lucide/vue";
 import type { GrowthEntry } from "../types";
 import {
@@ -32,12 +32,27 @@ const aiReady = computed(() => aiAvailable());
 const insight = ref("");
 const insightError = ref("");
 const interpreting = ref(false);
+let insightController: AbortController | undefined;
+let insightSeq = 0;
 
-/** 只把聚合数字发给模型，结果只展示、不保存。 */
+function invalidateInsight() {
+  insightSeq++;
+  insightController?.abort();
+  insightController = undefined;
+  interpreting.value = false;
+  insight.value = "";
+  insightError.value = "";
+}
+
+watch(range, invalidateInsight);
+onBeforeUnmount(() => insightController?.abort());
+
 async function interpret() {
   if (interpreting.value || !aiReady.value) return;
+  const seq = ++insightSeq;
   interpreting.value = true;
   insightError.value = "";
+  insightController = new AbortController();
   try {
     const night = nightSummary(
       props.entries,
@@ -48,12 +63,19 @@ async function interpret() {
       ageMonths: props.ageMonths,
       night,
     });
-    const raw = await aiChat(TREND_SYSTEM_PROMPT, digest);
-    insight.value = guardMedicalOutput(raw).text.slice(0, 600);
+    const raw = await aiChat(TREND_SYSTEM_PROMPT, digest, insightController.signal);
+    if (seq === insightSeq) {
+      insight.value = guardMedicalOutput(raw).text.slice(0, 600);
+    }
   } catch (error) {
-    insightError.value = aiErrorMessage(error);
+    if (seq === insightSeq) {
+      insightError.value = aiErrorMessage(error);
+    }
   } finally {
-    interpreting.value = false;
+    if (seq === insightSeq) {
+      insightController = undefined;
+      interpreting.value = false;
+    }
   }
 }
 
@@ -255,7 +277,7 @@ function labelFor(date: string, index: number): string {
         }}
       </button>
       <span v-if="!aiReady" class="trend-ai-hint">
-        先在「家庭 → AI 辅助整理」里配置模型服务
+        先在「我的 → AI 辅助整理」里配置模型服务
       </span>
     </div>
     <p v-if="insight" class="trend-insight">{{ insight }}</p>

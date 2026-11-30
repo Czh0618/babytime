@@ -205,7 +205,7 @@ function round(value: number, decimals = 1) {
       }}表），实线是你记录的点。
     </p>
     <p v-else class="chart-legend">
-      在家庭页填写性别后，可叠加国标百分位参考线。
+      在「我的」页填写性别后，可叠加国标百分位参考线。
     </p>
     <p v-if="activePoint" class="chart-last">
       {{ selectedIndex !== null ? "选中" : "最近" }}：{{

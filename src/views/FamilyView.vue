@@ -70,7 +70,10 @@ const migration = migrationCopy({
 
 watch(
   () => props.baby,
-  (value) => {
+  (value, previous) => {
+    if (creating.value && value.id !== previous?.id) {
+      creating.value = false;
+    }
     if (!creating.value) Object.assign(draft, value);
   },
   { deep: true },
@@ -105,7 +108,7 @@ const aiDescription = computed(() => {
     return "语音整理目前使用本机规则。填入自己的模型服务即可开启 AI 辅助；照片和视频不会上传。";
   if (!status.enabled)
     return `已配置 ${status.model}，当前已暂停。语音整理会继续使用本机规则。`;
-  return `已连接 ${status.model}。AI 只接收你写下的文字与素材元信息，原片仍只保存在本机；生成内容一律是待确认草稿。`;
+  return `已连接 ${status.model}。AI 只接收你写下的文字或按天汇总的数字，原片仍只保存在本机；生成内容一律是待确认草稿。`;
 });
 
 const syncLabel = computed(() =>
@@ -147,7 +150,6 @@ function saveProfile() {
   notice.kind = "success";
   if (creating.value) {
     emit("addProfile", profile);
-    creating.value = false;
     return;
   }
   emit("save", profile);
@@ -199,9 +201,9 @@ function clearData() {
   <section class="page family-page" aria-labelledby="family-heading">
     <div class="page-heading-row">
       <div>
-        <p class="eyebrow">家庭时光</p>
-        <h1 id="family-heading" class="page-heading">一个家庭，一本时光</h1>
-        <p class="muted page-lede">记录属于你们，如何保存也由你们决定。</p>
+        <p class="eyebrow">我的</p>
+        <h1 id="family-heading" class="page-heading">我的宝宝与设置</h1>
+        <p class="muted page-lede">宝宝档案、数据隐私与备份，都在这里管理。</p>
       </div>
     </div>
     <div
@@ -360,15 +362,15 @@ function clearData() {
             <p class="muted">{{ aiDescription }}</p>
             <ul class="ai-scope">
               <li><span>语音整理</span>只发你口述或输入的文字，不发录音。</li>
-              <li>
-                <span>待整理起名</span>只发文件名、类型、拍摄时间和那句话，看不到画面。
-              </li>
               <li><span>趋势解读</span>只发按天汇总的数字与月龄，不发原话。</li>
               <li>
-                <span>问记录、对话修改</span>发你的问题、本次对话里最近几轮问答，以及相关喂奶、睡眠、尿布、测量记录的时间和数量；不发备注、原话和标题。「上次喂奶几点」这类固定问法由本机直接回答，什么都不发。修改要你确认后才保存。
+                <span>本机助手</span>发你的问题、本次对话里最近几轮问答，以及相关喂奶、睡眠、尿布、测量记录的时间和数量。固定问题由规则直接回答，修改由你确认后保存。
               </li>
               <li>
-                宝宝生日和照片视频始终不发；文字里出现的宝宝姓名会先替换成「宝宝」再发送（单字昵称可能无法完全识别）。结果一律先给你确认。
+                本机 AI 功能会将文字里的宝宝姓名替换成「宝宝」（单字昵称可能无法完全识别）。照片、视频和生日字段不会发送给模型。
+              </li>
+              <li>
+                <span>家庭助手</span>多设备同步开启后也用此模型，可能发送宝宝昵称、月龄、相关记录、近期对话和长期记忆。修改历史记录由你确认后保存。
               </li>
             </ul>
           </div>
@@ -534,7 +536,7 @@ function clearData() {
           <div>
             <strong>清理未归档素材</strong>
             <p class="muted">
-              「这次不收录」和删除记录时留下的原片不会出现在任何记录里，共
+              删除记录时选择保留的原片不会出现在任何记录里，共
               {{ unreferencedCount }} 个，仍占本机空间。清理后会从本机和已开启同步的服务器移除，无法撤销。
             </p>
           </div>

@@ -45,6 +45,8 @@ function addMinutes(value: string, minutes: number): string {
   );
 }
 
+const ONGOING_LIMIT_MS = 24 * 60 * 60_000;
+
 export function deriveSleepSegments(entries: GrowthEntry[]): SleepSegment[] {
   const events = entries
     .filter((entry) => entry.care?.kind === "sleep" && entry.capturedAt)
@@ -67,9 +69,9 @@ export function deriveSleepSegments(entries: GrowthEntry[]): SleepSegment[] {
     }
     if (care.sleepState === "awake") {
       if (pending) {
-        const minutes =
-          (Date.parse(entry.capturedAt) - Date.parse(pending.at)) / 60_000;
-        if (minutes > 0)
+        const diffMs = Date.parse(entry.capturedAt) - Date.parse(pending.at);
+        const minutes = diffMs / 60_000;
+        if (minutes > 0 && diffMs <= ONGOING_LIMIT_MS)
           segments.push({
             start: pending.at,
             end: entry.capturedAt,
@@ -96,9 +98,6 @@ export function deriveSleepSegments(entries: GrowthEntry[]): SleepSegment[] {
     });
   return segments;
 }
-
-/** 超过 24 小时还没点「醒来」，当作忘了点，不再往上续。 */
-const ONGOING_LIMIT_MS = 24 * 60 * 60_000;
 
 /**
  * 正在睡的那条记录：不晚于现在的最近一条睡眠记录仍是「睡着」（没醒来、没时长）。

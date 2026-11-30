@@ -20,7 +20,30 @@ function legacyWorkspace(): Record<string, unknown> {
       mediaId: (mediaIds as string[])[0],
     }));
   workspace.entries = convert(workspace.entries as Array<Record<string, unknown>>);
-  workspace.candidates = convert(workspace.candidates as Array<Record<string, unknown>>);
+  workspace.candidates = [
+    {
+      id: "demo-smile",
+      mediaId: "demo-video-smile",
+      title: "这一刻，你的小小笑脸",
+      note: "想把你的小小笑脸，留给以后的我们。",
+      capturedAt: "2026-11-04T17:24",
+      start: 8,
+      end: 16,
+      origin: "demo",
+      status: "pending",
+    },
+    {
+      id: "demo-tummy",
+      mediaId: "demo-video-tummy",
+      title: "趴着看世界的片刻",
+      note: "今天也在认真地看这个世界。",
+      capturedAt: "2026-11-03T10:18",
+      start: 12,
+      end: 20,
+      origin: "demo",
+      status: "pending",
+    },
+  ];
   return workspace;
 }
 

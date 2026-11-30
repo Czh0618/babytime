@@ -126,7 +126,7 @@ test("恢复备份后的孤儿原片回收：只删不再被引用的原片", as
   assert.equal(rows.size, 0);
 });
 
-test("未归档素材：记录或待整理候选仍在用的、以及示例素材都不算", () => {
+test("未归档素材：记录仍在用的、以及示例素材都不算；旧候选不再保留", () => {
   const asset = (id: string, demo = false) => ({
     id, ...(demo ? { demo: true } : {}),
     kind: "image" as const, name: `${id}.jpg`, mime: "image/jpeg", size: 10,
@@ -150,6 +150,6 @@ test("未归档素材：记录或待整理候选仍在用的、以及示例素�
       capturedAt: "2026-11-08T09:00", origin: "upload", status: "dismissed",
     },
   ];
-  assert.deepEqual(unreferencedMediaIds(workspace), ["m3"]);
+  assert.deepEqual(unreferencedMediaIds(workspace), ["m2", "m3"]);
   assert.deepEqual(unreferencedMediaIds(emptyWorkspace()), []);
 });

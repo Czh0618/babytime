@@ -155,12 +155,17 @@ export function switchTimerSide(
   now = new Date(),
 ): ActiveTimer {
   if (timer.side === side) return timer;
+  const base = timer.accumulated ?? { left: 0, right: 0 };
+  const current = segmentSeconds(timer, now) / 60;
   return {
     ...timer,
     side,
     segmentAt: localDateTime(now),
     segmentStartedMs: now.getTime(),
-    accumulated: feedingSideMinutes(timer, now),
+    accumulated: {
+      left: base.left + (timer.side === "left" ? current : 0),
+      right: base.right + (timer.side === "right" ? current : 0),
+    },
   };
 }
 

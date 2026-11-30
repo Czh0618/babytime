@@ -4,15 +4,13 @@ import {
   Clapperboard,
   HardDrive,
   HeartPulse,
-  House,
   LockKeyhole,
   NotebookPen,
   Mic,
   Plus,
-  Sparkles,
+  UserRound,
 } from "@lucide/vue";
 import TimeView from "./views/TimeView.vue";
-import InboxView from "./views/InboxView.vue";
 import RecapView from "./views/RecapView.vue";
 import FamilyView from "./views/FamilyView.vue";
 import HealthView from "./views/HealthView.vue";
@@ -31,6 +29,7 @@ import BackupReminder from "./components/BackupReminder.vue";
 import QuickLogCard from "./components/QuickLogCard.vue";
 import AgentHome from "./components/AgentHome.vue";
 import { homeMode, setHomeMode } from "./lib/home-mode";
+import { LEGACY_PROFILE_ID } from "./domain/profiles";
 import type { EditProposal } from "./domain/agent-edit";
 import FirstRunGuide from "./components/FirstRunGuide.vue";
 import TodayCareSummary from "./components/TodayCareSummary.vue";
@@ -65,19 +64,12 @@ import { ageOn } from "./domain/age";
 import { useWorkspace } from "./lib/workspace";
 import {
   aiAvailable,
-  aiChat,
-  aiErrorMessage,
   refreshAIStatus,
 } from "./lib/ai-service";
 import {
   ensurePersistenceRequested,
   initializePersistenceStatus,
 } from "./lib/persistence";
-import {
-  CAPTION_SYSTEM_PROMPT,
-  buildCaptionUserPrompt,
-  parseAICaption,
-} from "./domain/ai";
 import { shouldRemindBackup } from "./domain/backup-reminder";
 import { defaultVaccinePlan, type VaccineTask } from "./domain/vaccines";
 import { measurementDraft } from "./domain/growth";
@@ -92,7 +84,6 @@ import { isNightTime } from "./domain/night";
 import { exportLegacyRecords, exportRecap, exportRecords } from "./lib/export";
 import type {
   BabyProfile,
-  Candidate,
   HealthCheckRecord,
   EntryDraft,
   GrowthEntry,
@@ -111,7 +102,6 @@ type Overlay =
   | { kind: "batchEdit"; ids: string[] }
   | {
       kind: "editor";
-      candidate?: Candidate;
       entry?: GrowthEntry;
       initialDraft?: EntryDraft;
     }
@@ -136,7 +126,6 @@ const {
   storageError,
   importing,
   importProgress,
-  pending,
   hasDemo,
   stats,
   profiles,
@@ -154,9 +143,8 @@ const {
 const tabs = [
   { id: "time", name: "今天", icon: NotebookPen },
   { id: "health", name: "健康", icon: HeartPulse },
-  { id: "inbox", name: "待整理", icon: Sparkles },
   { id: "recap", name: "回顾", icon: Clapperboard },
-  { id: "family", name: "家庭", icon: House },
+  { id: "family", name: "我的", icon: UserRound },
 ] as const;
 const currentTab = () =>
   tabs.some((tab) => tab.id === location.hash.slice(1))
@@ -172,7 +160,6 @@ const formError = ref("");
 const importErrors = ref<string[]>([]);
 const importWarnings = ref<string[]>([]);
 const originalChoice = ref(false);
-const suggestingId = ref("");
 const aiReady = computed(() => aiAvailable());
 const backupDismissed = ref(false);
 const lastBackupAt = ref<string | null>(null);
@@ -232,7 +219,14 @@ function say(message: string, error = false) {
   if (!error)
     toastTimer = setTimeout(() => {
       notice.value = "";
+      failed.value = false;
     }, 5500);
+}
+
+function dismissNotice() {
+  clearTimeout(toastTimer);
+  notice.value = "";
+  failed.value = false;
 }
 
 async function perform(action: () => Promise<unknown>, success = "") {
@@ -268,11 +262,15 @@ function consumeQuickLink() {
 function onHashChange() {
   tab.value = currentTab();
   consumeQuickLink();
-  overlay.value = null;
-  formError.value = "";
+  visitOpen.value = false;
+  if (!busy.value) {
+    overlay.value = null;
+    formError.value = "";
+  }
 }
 function openImport() {
   importErrors.value = [];
+  importWarnings.value = [];
   formError.value = "";
   overlay.value = { kind: "import" };
 }
@@ -399,7 +397,6 @@ function quickLog(kind: QuickKind, repeat = false) {
       void perform(async () => {
         await model.saveEntry(
           { ...previousDraft, care: updatedCare },
-          undefined,
           sleeping,
         );
         recentQuick.value = {
@@ -442,7 +439,7 @@ function undoQuick(id: string) {
   if (!entry) return;
   if (previousDraft) {
     void perform(
-      () => model.saveEntry(previousDraft, undefined, entry),
+      () => model.saveEntry(previousDraft, entry),
       undoMessage,
     );
   } else {
@@ -500,13 +497,6 @@ function openActivity(activity: ParentActivity) {
     },
   };
 }
-function openReview(candidate: Candidate) {
-  formError.value = "";
-  overlay.value = { kind: "editor", candidate };
-}
-function mediaFor(id?: string): MediaAsset | undefined {
-  return workspace.value.media.find((media) => media.id === id);
-}
 
 /** P7.1：按记录里的顺序取回全部素材，第一张是封面。 */
 function mediaListFor(ids?: string[]): MediaAsset[] {
@@ -536,34 +526,6 @@ const syncOnline = () => void syncNow();
 function openAiSettings() {
   formError.value = "";
   overlay.value = { kind: "aiSettings" };
-}
-
-/** 给待整理候选生成文案建议：只发送文字元信息，结果仍等家长确认。 */
-async function suggestCaption(candidate: Candidate, hint: string) {
-  if (suggestingId.value) return;
-  const media = mediaFor(candidate.mediaIds[0]);
-  suggestingId.value = candidate.id;
-  operations.value++;
-  try {
-    const raw = await aiChat(
-      CAPTION_SYSTEM_PROMPT,
-      buildCaptionUserPrompt({
-        fileName: media?.name ?? "原始素材",
-        kind: media?.kind ?? "image",
-        capturedAt: candidate.capturedAt,
-        duration: media?.duration,
-        hint,
-      }),
-    );
-    const caption = parseAICaption(raw);
-    await model.applyCandidateSuggestion(candidate.id, caption);
-    say("AI 起好了名字，确认前还可以改。");
-  } catch (error) {
-    say(aiErrorMessage(error), true);
-  } finally {
-    operations.value--;
-    suggestingId.value = "";
-  }
 }
 
 const lastImport = ref<string[]>([]);
@@ -597,7 +559,7 @@ async function saveEntry(draft: EntryDraft, slots: MediaSlotInput[]) {
   if (current?.kind !== "editor") return;
   if (
     await perform(
-      () => model.saveEntry(draft, current.candidate, current.entry, slots),
+      () => model.saveEntry(draft, current.entry, slots),
       "已收进成长时光，你的修改已保留。",
     )
   ) {
@@ -627,7 +589,7 @@ async function saveVoice(drafts: VoiceDraft[], batchId: string, direct = false) 
 
 /** 助手模式里家长确认过的修改：走和编辑窗口相同的保存，12 秒内可撤销回原样。 */
 async function applyAgentEdit(proposal: EditProposal) {
-  const saved = await perform(() => model.saveEntry(proposal.draft, undefined, proposal.entry));
+  const saved = await perform(() => model.saveEntry(proposal.draft, proposal.entry));
   if (saved) {
     recentQuick.value = {
       id: proposal.entry.id,
@@ -652,35 +614,36 @@ async function createRecap(draft: RecapDraft) {
     overlay.value = { kind: "recap", id: saved!.id };
 }
 
-function askDelete(entry: GrowthEntry) {
+function openConfirm(config: Omit<Extract<Overlay, { kind: "confirm" }>, "kind">) {
   originalChoice.value = false;
-  overlay.value = {
-    kind: "confirm",
+  formError.value = "";
+  overlay.value = { kind: "confirm", ...config };
+}
+
+function askDelete(entry: GrowthEntry) {
+  openConfirm({
     title: "删除这条成长记录？",
     description:
       "删除后会从时间轴和引用它的回顾中移除。默认保留原片；也可以只删掉这条记录独有的原片，其它记录还在用的会保留。",
     originalOption: Boolean(entry.mediaIds?.length),
     action: () => model.deleteEntry(entry, originalChoice.value),
-  };
+  });
 }
 
 function askClear() {
-  originalChoice.value = false;
-  overlay.value = {
-    kind: "confirm",
+  openConfirm({
     title: "清空本机的全部时光？",
     description:
-      "这会删除当前浏览器里的宝宝资料、原片、成长记录和回顾，无法撤销。建议先在上方导出备份 JSON。开启了多设备同步时，本机的家庭密钥也会一并清除，服务器和家人设备上的记录不受影响。",
+      "这会删除当前浏览器里的宝宝资料、原片、成长记录、回顾和助手对话，无法撤销。建议先在上方导出备份 JSON。开启了多设备同步时，本机的家庭密钥也会一并清除，服务器和家人设备上的记录不受影响。",
     action: async () => {
       await model.reset();
       navigate("time");
     },
-  };
+  });
 }
 
 function askRestore(file: File) {
-  overlay.value = {
-    kind: "confirm",
+  openConfirm({
     title: "用备份覆盖当前记录？",
     description:
       "当前的宝宝资料、成长记录和回顾会被备份内容替换，无法撤销。如需保留，请先导出。",
@@ -696,7 +659,7 @@ function askRestore(file: File) {
       );
       navigate("time");
     },
-  };
+  });
 }
 
 async function downloadLegacyBackup() {
@@ -748,40 +711,36 @@ function addProfile(baby: BabyProfile) {
 function askRemoveProfile(id: string) {
   const profile = profiles.value.find((item) => item.id === id);
   if (!profile) return;
-  overlay.value = {
-    kind: "confirm",
+  openConfirm({
     title: `删除「${profile.name}」的档案？`,
     description:
       "这会从这台设备移除该宝宝的资料、记录、接种与素材，并同步到家人的设备；另一个设备上的原片仍各自保留。至少保留一个宝宝档案。",
     confirmLabel: "确认删除",
     action: () => model.deleteProfile(id),
-  };
+  });
 }
 
 function askDeleteRecap(id: string) {
-  overlay.value = {
-    kind: "confirm",
+  openConfirm({
     title: "删除这份回顾？",
     description: "只删除这份回顾，成长记录和原片会保留。",
     action: () => model.deleteRecap(id),
-  };
+  });
 }
 
-/** 清理「这次不收录」等操作留下的、没有任何记录引用的素材。 */
 function askCleanupMedia() {
   const count = unreferencedMediaCount.value;
   if (!count) return;
-  overlay.value = {
-    kind: "confirm",
+  openConfirm({
     title: `清理 ${count} 个未归档素材？`,
     description:
-      "这些素材不在任何成长记录或待整理里，多来自「这次不收录」或删除记录时保留了原片。清理后会从本机和已开启同步的服务器移除，无法撤销。",
+      "这些素材不在任何成长记录里，多来自删除记录时保留了原片。清理后会从本机和已开启同步的服务器移除，无法撤销。",
     confirmLabel: "确认清理",
     success: "已清理未归档素材。",
     action: async () => {
       await model.cleanupUnreferencedMedia();
     },
-  };
+  });
 }
 
 function saveVaccinePlan(plan: VaccinePlan) {
@@ -847,6 +806,10 @@ const visitSummary = computed(() =>
 /** 切换当前宝宝只影响本机显示，不重载页面、也不进同步。 */
 function switchBaby(event: Event) {
   const id = (event.target as HTMLSelectElement).value;
+  clearTimeout(quickTimer);
+  recentQuick.value = null;
+  lastImport.value = [];
+  anniversaryDismissed.value = false;
   void perform(() => model.switchProfile(id));
 }
 
@@ -902,7 +865,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app-shell">
+  <div
+    class="app-shell"
+    :data-app-state="loading ? 'loading' : storageError ? 'storage_error' : busy ? 'busy' : 'ready'"
+    :data-overlay="overlay?.kind ?? (visitOpen ? 'visit' : 'none')"
+  >
     <aside class="sidebar">
       <header class="brand">
         <a href="#time" class="wordmark" aria-label="BabyTime 宝宝时光首页"
@@ -936,10 +903,6 @@ onBeforeUnmount(() => {
           ><component :is="item.icon" :size="20" :stroke-width="1.6" /><span>{{
             item.name
           }}</span
-          ><span
-            v-if="item.id === 'inbox' && pending.length"
-            class="nav-count"
-            >{{ pending.length }}</span
           ></a
         >
       </nav>
@@ -983,7 +946,7 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="profiles.length > 1" class="profile-switch">
           <label for="profile-select">当前宝宝</label>
-          <select id="profile-select" :value="activeProfile.id" @change="switchBaby">
+          <select id="profile-select" :value="activeProfile.id" :disabled="busy" @change="switchBaby">
             <option v-for="profile in profiles" :key="profile.id" :value="profile.id">
               {{ profile.name }}
             </option>
@@ -1001,6 +964,7 @@ onBeforeUnmount(() => {
           :role="failed ? 'alert' : 'status'"
         >
           {{ notice }}
+          <button v-if="failed" class="link-button" type="button" @click="dismissNotice">知道了</button>
         </div>
         <p v-if="lastImport.length" class="toast" role="status">已收进本次记录 <button class="link-button" :disabled="busy" @click="undoImport">撤销本次导入</button></p>
         <TimeView
@@ -1008,12 +972,10 @@ onBeforeUnmount(() => {
           :baby="activeProfile"
           :entries="entries"
           :media="media"
-          :pending-count="pending.length"
           :night="night"
           :minimal="homeMode === 'agent'"
           @add="openImport"
-          @demo="perform(model.loadDemo, '已加载示例，可随时在家庭页清除。')"
-          @review="navigate('inbox')"
+          @demo="perform(model.loadDemo, '已加载示例，可随时在「我的」页清除。')"
           @favorite="(id) => perform(() => model.toggleFavorite(id))"
           @open="(entry) => (overlay = { kind: 'detail', id: entry.id })"
         >
@@ -1023,7 +985,7 @@ onBeforeUnmount(() => {
               :baby="activeProfile"
               :busy="busy"
               @voice="openVoice"
-              @demo="perform(model.loadDemo, '已加载示例，可随时在家庭页清除。')"
+              @demo="perform(model.loadDemo, '已加载示例，可随时在「我的」页清除。')"
               @profile="
                 (baby) =>
                   perform(() => model.saveProfile(baby), '宝宝资料已保存。')
@@ -1037,6 +999,7 @@ onBeforeUnmount(() => {
             </div>
             <template v-if="homeMode === 'classic'">
               <QuickLogCard
+                :key="activeProfile.id"
                 :timer="currentTimer"
                 :context="quickState"
                 :recent="recentQuick"
@@ -1061,10 +1024,13 @@ onBeforeUnmount(() => {
             <AgentHome
               v-if="homeMode === 'agent'"
               :key="activeProfile.id"
+              :profile-id="activeProfile.id ?? LEGACY_PROFILE_ID"
               :entries="entries"
               :age-months="ageMonths"
               :baby-name="activeProfile.name"
               :recent="recentQuick"
+              :sync-enabled="syncState.enabled"
+              :on-pull-sync="() => syncNow(false)"
               :save="(drafts, batchId) => saveVoice(drafts, batchId, true)"
               :apply-edit="applyAgentEdit"
               @voice="openVoiceWith"
@@ -1076,6 +1042,7 @@ onBeforeUnmount(() => {
             <template v-else>
               <AnniversaryCard
                 v-if="anniversary && !anniversaryDismissed"
+                :key="activeProfile.id"
                 :anniversary="anniversary"
                 :ai-ready="aiReady"
                 :baby-name="activeProfile.name"
@@ -1103,23 +1070,9 @@ onBeforeUnmount(() => {
             </template>
           </template>
         </TimeView>
-        <InboxView
-          v-else-if="tab === 'inbox'"
-          :candidates="pending"
-          :media="media"
-          :ai-available="aiReady"
-          :suggesting-id="suggestingId"
-          @add="openImport"
-          @review="openReview"
-          @suggest="suggestCaption"
-          @open-ai-settings="openAiSettings"
-          @dismiss="
-            (id) =>
-              perform(() => model.dismiss(id), '这次不收录，原片仍保存在本机。')
-          "
-        />
         <RecapView
           v-else-if="tab === 'recap'"
+          :key="activeProfile.id"
           :entries="entries"
           :media="media"
           :recaps="recaps"
@@ -1141,6 +1094,7 @@ onBeforeUnmount(() => {
         />
         <HealthView
           v-else-if="tab === 'health'"
+          :key="activeProfile.id"
           :baby="activeProfile"
           :plan="vaccinePlan"
           :records="vaccinations"
@@ -1162,6 +1116,7 @@ onBeforeUnmount(() => {
         />
         <FamilyView
           v-else
+          :key="activeProfile.id"
           :baby="activeProfile"
           :profiles="profiles"
           :stats="stats"
@@ -1234,10 +1189,9 @@ onBeforeUnmount(() => {
     />
     <EntryEditor
       v-if="overlay?.kind === 'editor'"
-      :candidate="overlay.candidate"
       :entry="overlay.entry"
       :initial-draft="overlay.initialDraft"
-      :media="mediaListFor(overlay.candidate?.mediaIds || overlay.entry?.mediaIds)"
+      :media="mediaListFor(overlay.entry?.mediaIds)"
       :busy="busy"
       :save-error="formError"
       @close="overlay = null"

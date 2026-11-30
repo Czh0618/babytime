@@ -121,3 +121,68 @@ export function createTransport(key: string): Transport {
     return data;
   };
 }
+
+export class SyncApiError extends Error {
+  readonly status?: number;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export async function syncApiRequest<T>(
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
+  path: string,
+  body?: unknown,
+  timeoutMs = TIMEOUT_MS,
+): Promise<T> {
+  const unavailable = syncUnavailableReason();
+  if (unavailable) throw new Error(unavailable);
+  const config = readSyncConfig();
+  if (!config || !config.enabled) {
+    throw new Error("还没有开启多设备同步。");
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let response: Response;
+  let data: ({ error?: string } & T) | null;
+  try {
+    response = await fetch(path, {
+      method,
+      headers: {
+        authorization: `Bearer ${config.key}`,
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      signal: controller.signal,
+    });
+    data = (await response.json().catch(() => {
+      if (controller.signal.aborted) throw controller.signal.reason;
+      return null;
+    })) as typeof data;
+  } catch {
+    if (controller.signal.aborted) {
+      throw new SyncApiError("同步服务响应超时，请稍后重试。");
+    }
+    throw new SyncApiError("连不上同步服务，请检查网络。");
+  } finally {
+    clearTimeout(timer);
+  }
+  if (response.status === 401) {
+    throw new SyncApiError("家庭密钥不正确，请在同步设置里重新填写。", 401);
+  }
+  if (response.status === 404) {
+    const message = typeof data?.error === "string" ? data.error : "";
+    if (message && message !== "没有这个 Bot 接口。" && message !== "没有这个接口。") {
+      throw new SyncApiError(message, 404);
+    }
+    throw new SyncApiError("当前同步服务暂不支持该 Bot 接口。", 404);
+  }
+  if (response.status === 405 || !data) {
+    throw new SyncApiError("当前同步服务暂不支持该 Bot 接口。", response.status);
+  }
+  if (!response.ok) {
+    throw new SyncApiError(data.error ?? `服务端返回 ${response.status}。`, response.status);
+  }
+  return data;
+}

@@ -187,6 +187,7 @@ test("P7.2.1 墓碑超期后随拉取删除磁盘文件；reset 也清掉素材�
     assert.equal(existsSync(join(h.dir, ID)), true);
     h.store.push({ deviceId: "A", records: [{ kind: "media", id: ID, payload: { id: ID } }] });
     h.store.push({ deviceId: "A", records: [{ kind: "media", id: ID, deleted: true }] });
+    assert.equal((await h.call(path)).status, 404, "打上墓碑后立即拒绝下载已删原片");
     h.store.pull(undefined, "B");
     assert.equal(existsSync(join(h.dir, ID)), true, "未超期时文件保留");
 

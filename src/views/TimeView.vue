@@ -2,11 +2,9 @@
 import { computed, ref, watch } from "vue";
 import {
   ChevronDown,
-  ChevronRight,
   ChevronUp,
   Plus,
   Search,
-  Sparkles,
   Star,
 } from "@lucide/vue";
 import TimelineRow from "../components/TimelineRow.vue";
@@ -25,16 +23,14 @@ const props = defineProps<{
   baby: BabyProfile;
   entries: GrowthEntry[];
   media: MediaAsset[];
-  pendingCount: number;
   night?: boolean;
-  /** 助手模式：只留今天区域，不显示待整理提示与时间轴。 */
+  /** 助手模式：只留今天区域，不显示时间轴。 */
   minimal?: boolean;
 }>();
 
 const emit = defineEmits<{
   add: [];
   demo: [];
-  review: [];
   favorite: [id: string];
   open: [entry: GrowthEntry];
 }>();
@@ -148,24 +144,6 @@ function toggleDay(date: string) {
     </section>
 
     <template v-if="!minimal">
-    <div v-if="pendingCount > 0" class="review-banner" role="status">
-      <div class="review-banner-icon">
-        <Sparkles :size="19" aria-hidden="true" />
-      </div>
-      <div>
-        <strong>{{ pendingCount }} 个瞬间，等你来确认</strong>
-        <span>素材已经保存，决定权交给你。</span>
-      </div>
-      <button
-        class="icon-button"
-        type="button"
-        aria-label="查看待整理瞬间"
-        @click="emit('review')"
-      >
-        <ChevronRight :size="19" aria-hidden="true" />
-      </button>
-    </div>
-
     <div class="section-heading-row">
       <div>
         <p class="eyebrow">最近的时光</p>
@@ -303,7 +281,7 @@ function toggleDay(date: string) {
         {{
           hasQuery
             ? "换个关键词或照护类别试试。"
-            : "新的照片和视频，会在你确认后出现在这里。"
+            : "新的照片、视频和日常记录，会按时间出现在这里。"
         }}
       </p>
       <button
@@ -341,8 +319,7 @@ function toggleDay(date: string) {
   order: -1;
 }
 .page-topline,
-.section-heading-row,
-.review-banner {
+.section-heading-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -353,13 +330,6 @@ function toggleDay(date: string) {
 }
 .add-button {
   flex: none;
-}
-.review-banner {
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 14px;
-  background: var(--surface);
-  text-align: left;
 }
 .memory-banner {
   display: grid;
@@ -404,29 +374,6 @@ function toggleDay(date: string) {
   letter-spacing: 1px;
 }
 .memory-caption {
-  color: var(--muted);
-  font-size: 12px;
-}
-.review-banner-icon {
-  display: grid;
-  place-items: center;
-  flex: 0 0 38px;
-  width: 38px;
-  height: 38px;
-  border-radius: 13px;
-  color: var(--accent);
-  background: var(--tint);
-}
-.review-banner > div:nth-child(2) {
-  display: grid;
-  gap: 2px;
-  flex: 1;
-  min-width: 0;
-}
-.review-banner strong {
-  font-weight: 600;
-}
-.review-banner span {
   color: var(--muted);
   font-size: 12px;
 }
@@ -579,9 +526,6 @@ function toggleDay(date: string) {
   }
   .page-heading {
     font-size: 22px;
-  }
-  .review-banner {
-    align-items: flex-start;
   }
 }
 </style>

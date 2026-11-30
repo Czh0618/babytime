@@ -122,12 +122,14 @@ function handleClip(event: "metadata" | "play" | "timeupdate") {
       <button
         class="button button-secondary"
         type="button"
+        :disabled="busy"
         @click="emit('edit')"
       >
         <Pencil :size="16" />编辑记录</button
       ><button
         class="icon-button"
         type="button"
+        :disabled="busy"
         :aria-pressed="entry.favorite"
         :aria-label="entry.favorite ? '取消收藏' : '收藏这个瞬间'"
         @click="emit('favorite')"
@@ -139,6 +141,7 @@ function handleClip(event: "metadata" | "play" | "timeupdate") {
       ><button
         class="icon-button danger-text"
         type="button"
+        :disabled="busy"
         aria-label="删除这条记录"
         @click="emit('remove')"
       >

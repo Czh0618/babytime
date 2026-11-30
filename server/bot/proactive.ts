@@ -1,0 +1,376 @@
+import { summarizeTemperature } from "../../src/domain/care-records.ts";
+import { localDate } from "../../src/domain/date.ts";
+import { nextFeedingReference } from "../../src/domain/feeding.ts";
+import { buildHandoffSummary } from "../../src/domain/handoff.ts";
+import { healthCheckTasks } from "../../src/domain/health-checks.ts";
+import { deriveSleepSegments, formatMinutes, ongoingSleep } from "../../src/domain/sleep.ts";
+import { aggregateByDay } from "../../src/domain/stats.ts";
+import { addDays, defaultVaccinePlan, vaccineTasks } from "../../src/domain/vaccines.ts";
+import type { BabyProfile, GrowthEntry, VaccinationRecord } from "../../src/types.ts";
+import type { BotChannelAdapter, ProactiveNotice } from "./channel.ts";
+import type { BotStore } from "./store.ts";
+import type {
+  BotCard,
+  BotDataSnapshot,
+  BotMessage,
+  BotRule,
+  BotRuleConfig,
+  ProactiveRuleKind,
+} from "./types.ts";
+
+export interface ProactiveRuleDefinition {
+  ruleKind: ProactiveRuleKind;
+  label: string;
+  description: string;
+  defaultEnabled: boolean;
+  defaultConfig: BotRuleConfig;
+}
+
+export const DEFAULT_QUIET_START = "22:00";
+export const DEFAULT_QUIET_END = "07:00";
+
+export const PROACTIVE_RULE_DEFINITIONS: readonly ProactiveRuleDefinition[] = [
+  {
+    ruleKind: "daily_digest",
+    label: "每日照护日报",
+    description: "每晚固定时间汇总当天喂奶、睡眠、尿布与体温概况",
+    defaultEnabled: true,
+    defaultConfig: { hour: 21, minute: 0, quietStart: DEFAULT_QUIET_START, quietEnd: DEFAULT_QUIET_END },
+  },
+  {
+    ruleKind: "handoff_summary",
+    label: "每日交接班摘要",
+    description: "固定时间推送便于发给家人/阿姨看的今日交接摘要",
+    defaultEnabled: true,
+    defaultConfig: { hour: 18, minute: 0, quietStart: DEFAULT_QUIET_START, quietEnd: DEFAULT_QUIET_END },
+  },
+  {
+    ruleKind: "health_reminder",
+    label: "疫苗与儿保提醒",
+    description: "每天上午检查 7 天内到期或已过期的接种与儿保节点",
+    defaultEnabled: true,
+    defaultConfig: { hour: 9, minute: 0, quietStart: DEFAULT_QUIET_START, quietEnd: DEFAULT_QUIET_END },
+  },
+  {
+    ruleKind: "ongoing_sleep_guard",
+    label: "长睡眠未结束提醒",
+    description: "进行中睡眠超过设定时长时提示核对是否忘了点醒来",
+    defaultEnabled: true,
+    defaultConfig: { thresholdMinutes: 180, quietStart: DEFAULT_QUIET_START, quietEnd: DEFAULT_QUIET_END },
+  },
+  {
+    ruleKind: "feeding_window_hint",
+    label: "喂奶参考窗口提醒",
+    description: "距上次喂奶超过近期中位数间隔加偏移时长时轻提示",
+    defaultEnabled: false,
+    defaultConfig: { offsetMinutes: 30, quietStart: DEFAULT_QUIET_START, quietEnd: DEFAULT_QUIET_END },
+  },
+];
+
+const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+function clampRuleInt(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+function normalizeTimeString(value: unknown, fallback: string): string {
+  return typeof value === "string" && HHMM_RE.test(value) ? value : fallback;
+}
+
+export function normalizeRuleConfig(
+  ruleKind: ProactiveRuleKind,
+  raw: Record<string, unknown>,
+): BotRuleConfig {
+  const def = PROACTIVE_RULE_DEFINITIONS.find((item) => item.ruleKind === ruleKind);
+  const defaults = def?.defaultConfig ?? {};
+  const config: BotRuleConfig = {
+    quietStart: normalizeTimeString(raw.quietStart, defaults.quietStart ?? DEFAULT_QUIET_START),
+    quietEnd: normalizeTimeString(raw.quietEnd, defaults.quietEnd ?? DEFAULT_QUIET_END),
+  };
+  if (defaults.hour !== undefined) {
+    config.hour = clampRuleInt(raw.hour, 0, 23, defaults.hour);
+  }
+  if (defaults.minute !== undefined) {
+    config.minute = clampRuleInt(raw.minute, 0, 59, defaults.minute);
+  }
+  if (defaults.thresholdMinutes !== undefined) {
+    config.thresholdMinutes = clampRuleInt(raw.thresholdMinutes, 30, 720, defaults.thresholdMinutes);
+  }
+  if (defaults.offsetMinutes !== undefined) {
+    config.offsetMinutes = clampRuleInt(raw.offsetMinutes, 5, 240, defaults.offsetMinutes);
+  }
+  return config;
+}
+
+function parseMinutes(hhmm: string | undefined, fallback: number): number {
+  const match = /^(\d{2}):(\d{2})$/.exec(hhmm ?? "");
+  if (!match) return fallback;
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  if (h > 23 || m > 59) return fallback;
+  return h * 60 + m;
+}
+
+export function isQuietHours(
+  now: Date,
+  quietStart = DEFAULT_QUIET_START,
+  quietEnd = DEFAULT_QUIET_END,
+): boolean {
+  const current = now.getHours() * 60 + now.getMinutes();
+  const start = parseMinutes(quietStart, 22 * 60);
+  const end = parseMinutes(quietEnd, 7 * 60);
+  if (start === end) return false;
+  if (start < end) return current >= start && current < end;
+  return current >= start || current < end;
+}
+
+export function mergedRulesForBaby(botStore: BotStore, babyId: string): BotRule[] {
+  const existing = new Map(botStore.listRules(babyId).map((r) => [r.ruleKind, r]));
+  return PROACTIVE_RULE_DEFINITIONS.map((def) => {
+    const saved = existing.get(def.ruleKind);
+    return (
+      saved ?? {
+        id: `${babyId}:${def.ruleKind}`,
+        babyId,
+        ruleKind: def.ruleKind,
+        enabled: def.defaultEnabled,
+        config: { ...def.defaultConfig },
+        lastFiredKey: null,
+        updatedMs: 0,
+      }
+    );
+  });
+}
+
+function reachedScheduledTime(now: Date, hour = 9, minute = 0): boolean {
+  return now.getHours() * 60 + now.getMinutes() >= hour * 60 + minute;
+}
+
+function evaluateRule(options: {
+  rule: BotRule;
+  profile: BabyProfile;
+  entries: GrowthEntry[];
+  vaccinations: VaccinationRecord[];
+  now: Date;
+  force?: boolean;
+}): { firedKey: string; text: string; cards: BotCard[] } | null {
+  const { rule, profile, entries, vaccinations, now, force } = options;
+  const today = localDate(now);
+  const name = profile.name || "宝宝";
+
+  if (rule.ruleKind === "daily_digest") {
+    const scheduledReached = reachedScheduledTime(now, rule.config.hour ?? 21, rule.config.minute ?? 0);
+    const firedKey = !scheduledReached && force ? `manual:daily_digest:${today}` : `daily_digest:${today}`;
+    if (rule.lastFiredKey === firedKey) return null;
+    if (!force && !scheduledReached) {
+      return null;
+    }
+    const days = aggregateByDay(entries, 7, today);
+    const todayStats = days.at(-1);
+    if (!todayStats?.hasData) return null;
+    const sleep = formatMinutes(todayStats.sleepMinutes);
+    const temp = summarizeTemperature(entries, today);
+    const parts = [
+      `${name}今天（${today.slice(5)}）共喂奶 ${todayStats.feedingCount} 次` +
+        (todayStats.intakeMl ? `（摄入 ${todayStats.intakeMl} ml）` : ""),
+      `睡眠 ${sleep}`,
+      `换尿布 ${todayStats.diaperCount} 次`,
+    ];
+    if (temp) parts.push(`最高体温 ${temp.maxC}℃`);
+    const cards: BotCard[] = [
+      { kind: "stat", title: "今日喂奶", detail: `${todayStats.feedingCount} 次${todayStats.intakeMl ? ` · ${todayStats.intakeMl} ml` : ""}` },
+      { kind: "stat", title: "今日睡眠", detail: sleep },
+      { kind: "stat", title: "今日尿布", detail: `${todayStats.diaperCount} 次` },
+    ];
+    return { firedKey, text: `${parts.join("，")}。`, cards };
+  }
+
+  if (rule.ruleKind === "handoff_summary") {
+    const scheduledReached = reachedScheduledTime(now, rule.config.hour ?? 18, rule.config.minute ?? 0);
+    const firedKey = !scheduledReached && force ? `manual:handoff_summary:${today}` : `handoff_summary:${today}`;
+    if (rule.lastFiredKey === firedKey) return null;
+    if (!force && !scheduledReached) {
+      return null;
+    }
+    const summary = buildHandoffSummary(entries, { name, today, now });
+    if (!summary) return null;
+    return {
+      firedKey,
+      text: `今日交接摘要已准备好：\n${summary}`,
+      cards: [],
+    };
+  }
+
+  if (rule.ruleKind === "health_reminder") {
+    const scheduledReached = reachedScheduledTime(now, rule.config.hour ?? 9, rule.config.minute ?? 0);
+    const firedKey = !scheduledReached && force ? `manual:health_reminder:${today}` : `health_reminder:${today}`;
+    if (rule.lastFiredKey === firedKey) return null;
+    if (!force && !scheduledReached) {
+      return null;
+    }
+    if (!profile.birthDate) return null;
+    const soonCutoff = addDays(today, 7);
+    const plan = profile.vaccinePlan ?? defaultVaccinePlan();
+    const vDue = vaccineTasks(profile, plan, vaccinations, today).filter(
+      (t) => t.status === "overdue" || (t.status === "due-soon" && t.dueDate <= soonCutoff),
+    );
+    const hDue = healthCheckTasks(profile, profile.healthChecks ?? {}, today).filter(
+      (t) => t.status === "overdue" || (t.status === "due-soon" && t.dueDate && t.dueDate <= soonCutoff),
+    );
+    if (!vDue.length && !hDue.length) return null;
+    const cards: BotCard[] = [
+      ...vDue.slice(0, 4).map((t) => ({
+        kind: "health" as const,
+        title: `${t.name} 第 ${t.dose} 剂`,
+        detail: t.status === "overdue" ? `参考日期 ${t.dueDate}（已过）` : `参考日期 ${t.dueDate}`,
+      })),
+      ...hDue.slice(0, 4).map((t) => ({
+        kind: "health" as const,
+        title: t.node.label,
+        detail: t.status === "overdue" ? `参考日期 ${t.dueDate}（已过）` : `参考日期 ${t.dueDate}`,
+      })),
+    ];
+    return {
+      firedKey,
+      text: `${name}近期有 ${vDue.length} 项疫苗和 ${hDue.length} 项儿保体检临近或已过参考日期，具体以医生和接种门诊为准。`,
+      cards,
+    };
+  }
+
+  if (rule.ruleKind === "ongoing_sleep_guard") {
+    const sleeping = ongoingSleep(entries, now);
+    if (!sleeping) return null;
+    const firedKey = `ongoing_sleep_guard:${sleeping.id}`;
+    if (rule.lastFiredKey === firedKey) return null;
+    const elapsed = Math.floor((now.getTime() - Date.parse(sleeping.capturedAt)) / 60_000);
+    const threshold = rule.config.thresholdMinutes ?? 180;
+    if (elapsed < threshold) return null;
+    return {
+      firedKey,
+      text: `${name}从 ${sleeping.capturedAt.slice(11, 16)} 开始的睡眠已经记录 ${formatMinutes(elapsed)} 还没结束，如果已经醒来可以点一下「醒来」补齐时长。`,
+      cards: [{ kind: "sleep", title: `${sleeping.capturedAt.slice(11, 16)} 睡着了 · 已过 ${formatMinutes(elapsed)}`, entryId: sleeping.id }],
+    };
+  }
+
+  if (rule.ruleKind === "feeding_window_hint") {
+    const ref = nextFeedingReference(entries, now);
+    if (!ref || !ref.passed) return null;
+    const lastFeed = entries
+      .filter((e) => e.care?.kind === "feeding" && e.care.feedingMethod !== "pump" && e.capturedAt)
+      .sort((a, b) => b.capturedAt.localeCompare(a.capturedAt))[0];
+    const lastFeedMs = lastFeed ? Date.parse(lastFeed.capturedAt) : NaN;
+    if (!lastFeed || !Number.isFinite(lastFeedMs) || now.getTime() - lastFeedMs > 24 * 60 * 60_000) return null;
+    const firedKey = `feeding_window_hint:${lastFeed.capturedAt}`;
+    if (rule.lastFiredKey === firedKey) return null;
+    const [hh, mm] = ref.time.split(":").map(Number);
+    const refDate = new Date(now);
+    refDate.setHours(hh!, mm!, 0, 0);
+    if (refDate.getTime() > now.getTime()) {
+      refDate.setDate(refDate.getDate() - 1);
+    }
+    const offset = rule.config.offsetMinutes ?? 30;
+    if (now.getTime() - refDate.getTime() < offset * 60_000) return null;
+    return {
+      firedKey,
+      text: `参考提示：按近期喂奶间隔估算的下一次参考时间是 ${ref.time}，现在已经过了 ${offset} 分钟（仅作参考，请按宝宝实际饥饿信号喂养）。`,
+      cards: [{ kind: "feeding", title: `上次喂奶 ${lastFeed.capturedAt.slice(11, 16)}`, entryId: lastFeed.id }],
+    };
+  }
+
+  return null;
+}
+
+const activeProactiveRuns = new WeakMap<BotStore, Promise<unknown>>();
+
+export async function runProactiveTick(
+  deps: {
+    botStore: BotStore;
+    loadData: () => BotDataSnapshot;
+    channels?: BotChannelAdapter[];
+  },
+  now = new Date(),
+  options: { babyId?: string; force?: boolean; ignoreQuietHours?: boolean } = {},
+): Promise<BotMessage[]> {
+  const previous = activeProactiveRuns.get(deps.botStore) ?? Promise.resolve();
+  const current = previous.catch(() => {}).then(() => executeProactiveTick(deps, now, options));
+  activeProactiveRuns.set(deps.botStore, current);
+  return current;
+}
+
+async function executeProactiveTick(
+  deps: {
+    botStore: BotStore;
+    loadData: () => BotDataSnapshot;
+    channels?: BotChannelAdapter[];
+  },
+  now: Date,
+  options: { babyId?: string; force?: boolean; ignoreQuietHours?: boolean },
+): Promise<BotMessage[]> {
+  const data = deps.loadData();
+  const defaultId = data.profiles[0]?.id;
+  const profiles = options.babyId
+    ? data.profiles.filter((p) => p.id === options.babyId)
+    : data.profiles;
+  const created: BotMessage[] = [];
+
+  for (const profile of profiles) {
+    const babyId = profile.id;
+    if (!babyId) continue;
+    const includeUnscoped = babyId === defaultId;
+    const entries = data.entries.filter((e) => e.babyId === babyId || (includeUnscoped && !e.babyId));
+    const vaccinations = data.vaccinations.filter((v) => v.babyId === babyId || (includeUnscoped && !v.babyId));
+    const rules = mergedRulesForBaby(deps.botStore, babyId);
+
+    for (const rule of rules) {
+      if (!rule.enabled) continue;
+      if (
+        !options.ignoreQuietHours &&
+        isQuietHours(now, rule.config.quietStart, rule.config.quietEnd)
+      ) {
+        continue;
+      }
+      const outcome = evaluateRule({
+        rule,
+        profile,
+        entries,
+        vaccinations,
+        now,
+        force: options.force,
+      });
+      if (!outcome) continue;
+
+      const msg = deps.botStore.transaction(() => {
+        const latest = deps.botStore.getRule(babyId, rule.ruleKind);
+        if (latest && !latest.enabled) return null;
+        if (latest?.lastFiredKey === outcome.firedKey) return null;
+        const inserted = deps.botStore.addMessage({
+          babyId,
+          role: "assistant",
+          content: outcome.text,
+          cards: outcome.cards,
+          source: "proactive",
+          meta: { ruleKind: rule.ruleKind, local: true, usedAi: false },
+          read: false,
+        });
+        deps.botStore.markRuleFired(babyId, rule.ruleKind, outcome.firedKey, rule.config);
+        return inserted;
+      });
+      if (!msg) continue;
+      created.push(msg);
+
+      if (deps.channels?.length) {
+        const notice: ProactiveNotice = { babyId, ruleKind: rule.ruleKind, message: msg };
+        const deliveries = await Promise.allSettled(
+          deps.channels.map((ch) => ch.sendProactive(babyId, notice)),
+        );
+        for (const delivery of deliveries) {
+          if (delivery.status === "rejected") {
+            console.error(delivery.reason instanceof Error ? delivery.reason.message : delivery.reason);
+          }
+        }
+      }
+    }
+  }
+  return created;
+}

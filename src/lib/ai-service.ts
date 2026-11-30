@@ -189,7 +189,7 @@ export async function aiChatMessages(
 ): Promise<ChatReply> {
   const { tools, signal, override } = options;
   const config = override ?? readAIConfig();
-  if (!config) throw new AIServiceError("not-configured", "还没有配置 AI 服务，先在「家庭 → AI 辅助整理」里设置。");
+  if (!config) throw new AIServiceError("not-configured", "还没有配置 AI 服务，先在「我的 → AI 辅助整理」里设置。");
   if (!override && !config.enabled)
     throw new AIServiceError("disabled", "AI 服务已暂停。");
   const error = describeAIConfig(config);

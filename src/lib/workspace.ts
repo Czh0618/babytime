@@ -1,7 +1,6 @@
 import { computed, onBeforeUnmount, ref } from "vue";
 import type {
   BabyProfile,
-  Candidate,
   EntryDraft,
   GrowthEntry,
   MediaAsset,
@@ -19,7 +18,6 @@ import { createId } from "../domain/id";
 import { emptyWorkspace } from "../domain/seed";
 import {
   addDemo,
-  confirmCandidate,
   removeDemo,
   removeEntry,
   validateEntry,
@@ -46,9 +44,9 @@ import { validateProfile } from "../domain/profile";
 import { defaultVaccinePlan } from "../domain/vaccines";
 import type { VaccinationRecord, VaccinePlan } from "../types";
 import { decodeBackup } from "./backup";
+import { clearAgentChats } from "./agent-chat";
 import { addVoiceEntries } from "../domain/care-records";
 import type { VoiceDraft } from "../domain/care-types";
-import type { AICaption } from "../domain/ai";
 import { migrateSyncMeta, stampChanges } from "../domain/sync-meta";
 import { activeProfileOf, migrateProfiles } from "../domain/profiles";
 import { referencedMediaIds, unreferencedMediaIds } from "../domain/media-refs";
@@ -56,6 +54,7 @@ import { runSync, type SyncOutcome } from "../domain/sync";
 import {
   clearMediaProgress,
   readMediaProgress,
+  revokeCachedOriginals,
   syncMedia,
   writeMediaProgress,
 } from "./media-sync";
@@ -124,24 +123,26 @@ export function useWorkspace() {
     }
   }
 
-  async function refreshFromPeer() {
-    await writes.catch(() => {});
-    try {
-      const saved = await readWorkspace();
-      if (!saved || !isWorkspace(saved)) return;
-      const next = migrateMediaIds(migrateProfiles(saved, createId));
-      migrateSyncMeta(next, deviceId());
-      // 当前宝宝是本机偏好，不跟着其它标签页的切换跑。
-      if (next.profiles.some((item) => item.id === workspace.value.activeProfileId))
-        next.activeProfileId = workspace.value.activeProfileId;
-      await attachMedia(next);
-      const oldMedia = workspace.value.media;
-      workspace.value = next;
-      releaseUrls(oldMedia);
-      storageError.value = "";
-    } catch {
-      // 读失败时保留当前内存，等下一次写入广播再刷新。
-    }
+  function refreshFromPeer() {
+    const action = writes
+      .catch(() => {})
+      .then(async () => {
+        try {
+          const saved = await readWorkspace();
+          if (!saved || !isWorkspace(saved)) return;
+          const next = migrateMediaIds(migrateProfiles(saved, createId));
+          migrateSyncMeta(next, deviceId());
+          if (next.profiles.some((item) => item.id === workspace.value.activeProfileId))
+            next.activeProfileId = workspace.value.activeProfileId;
+          await attachMedia(next);
+          const oldMedia = workspace.value.media;
+          workspace.value = next;
+          releaseUrls(oldMedia);
+          storageError.value = "";
+        } catch {}
+      });
+    writes = action;
+    return action;
   }
 
   function listenPeers() {
@@ -179,9 +180,6 @@ export function useWorkspace() {
   const warningSigns = computed(() => activeProfile.value.warningSigns ?? {});
   const vaccinePlan = computed(() => activeProfile.value.vaccinePlan ?? defaultVaccinePlan());
 
-  const pending = computed(() =>
-    forActive(workspace.value.candidates).filter((item) => item.status === "pending"),
-  );
   const hasDemo = computed(
     () =>
       media.value.some((item) => item.demo) ||
@@ -199,6 +197,7 @@ export function useWorkspace() {
   );
 
   function releaseUrls(media: MediaAsset[]) {
+    revokeCachedOriginals(media.map((item) => item.id));
     media.forEach((item) => {
       if (item.url) URL.revokeObjectURL(item.url);
       if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
@@ -426,44 +425,31 @@ export function useWorkspace() {
     return { count, days: days.size, entryIds, errors, warnings };
   }
 
-  /** 这个素材是否还被「当前这条以外」的记录或候选引用。 */
+  /** 这个素材是否还被「当前这条以外」的记录引用。 */
   function referencedElsewhere(
     next: Workspace,
     id: string,
     entryId?: string,
-    candidateId?: string,
-    pendingOnly = false,
   ): boolean {
-    return (
-      next.entries.some(
-        (item) => item.id !== entryId && (item.mediaIds ?? []).includes(id),
-      ) ||
-      next.candidates.some(
-        (item) =>
-          item.id !== candidateId &&
-          (!pendingOnly || item.status === "pending") &&
-          (item.mediaIds ?? []).includes(id),
-      )
+    return next.entries.some(
+      (item) => item.id !== entryId && (item.mediaIds ?? []).includes(id),
     );
   }
 
   /**
-   * 只有待整理候选和其它记录算「还在用」；已确认 / 已忽略的候选界面上看不到，
-   * 但它们仍留在 candidates 里，这里顺手清掉失效引用，孤儿回收才不会误留原片。
+   * 清理旧候选里可能残余的失效媒体引用，避免孤儿回收误留原片。
    */
   function dropUnusedMedia(
     next: Workspace,
     ids: string[],
     entryId?: string,
-    candidateId?: string,
   ): string[] {
     const blockers = ids.filter((id) =>
-      referencedElsewhere(next, id, entryId, candidateId, true),
+      referencedElsewhere(next, id, entryId),
     );
     const drop = ids.filter((id) => !blockers.includes(id));
     for (const item of next.candidates)
-      if (item.status !== "pending")
-        item.mediaIds = item.mediaIds.filter((id) => !drop.includes(id));
+      item.mediaIds = item.mediaIds.filter((id) => !drop.includes(id));
     next.media = next.media.filter((item) => !drop.includes(item.id));
     return drop;
   }
@@ -474,7 +460,6 @@ export function useWorkspace() {
    */
   async function saveEntry(
     draft: EntryDraft,
-    candidate?: Candidate,
     existing?: GrowthEntry,
     slots?: MediaSlotInput[],
   ) {
@@ -488,7 +473,7 @@ export function useWorkspace() {
       await update((next) => {
         const entry = existing ? next.entries.find((item) => item.id === existing.id) : undefined;
         if (existing && !entry) throw new Error("这条记录已经被删除。");
-        const previousIds = entry?.mediaIds ?? candidate?.mediaIds ?? [];
+        const previousIds = entry?.mediaIds ?? [];
         let finalIds: string[] | undefined;
         if (slots) {
           if (slots.length > MAX_ENTRY_MEDIA)
@@ -508,7 +493,7 @@ export function useWorkspace() {
               previous &&
               !previous.url &&
               !previous.demo &&
-              !referencedElsewhere(next, previous.id, entry?.id, candidate?.id, true);
+              !referencedElsewhere(next, previous.id, entry?.id);
             const id = reusable ? previous.id : createId();
             const asset: MediaAsset = {
               id,
@@ -541,7 +526,7 @@ export function useWorkspace() {
             throw new Error("含视频的记录只能保留一个素材，请先移除其它照片。");
           removedIds = previousIds.filter((id) => !resolved.includes(id));
         }
-        const ids = finalIds ?? (entry?.mediaIds ?? candidate?.mediaIds ?? []);
+        const ids = finalIds ?? (entry?.mediaIds ?? []);
         const duration =
           ids.length === 1
             ? next.media.find((media) => media.id === ids[0])?.duration
@@ -554,11 +539,6 @@ export function useWorkspace() {
             entry.mediaIds = finalIds;
             if (createdAssets.length) entry.demo = false;
           }
-        } else if (candidate) {
-          const current = next.candidates.find((item) => item.id === candidate.id);
-          if (!current) throw new Error("这个候选已经被移除。");
-          if (finalIds) current.mediaIds = finalIds;
-          confirmCandidate(next, current, draft, createId());
         } else
           next.entries.push({
             ...draft,
@@ -569,7 +549,7 @@ export function useWorkspace() {
           });
         // 只有不再被任何其它记录引用的素材才从工作区移除，原片随后由 GC 回收。
         if (removedIds.length)
-          dropUnusedMedia(next, removedIds, entry?.id, candidate?.id);
+          dropUnusedMedia(next, removedIds, entry?.id);
       }, mediaFiles);
       if (removedIds.length) await collectOrphanMedia(workspace.value);
     } catch (error) {
@@ -607,26 +587,6 @@ export function useWorkspace() {
       count = addVoiceEntries(next, drafts, batchId);
     });
     return count;
-  }
-
-  async function dismiss(id: string) {
-    await update((next) => {
-      const item = next.candidates.find((entry) => entry.id === id);
-      if (item) item.status = "dismissed";
-    });
-  }
-
-  /** AI 建议只写入待确认候选；已确认的成长记录永远不会被重新分析覆盖。 */
-  async function applyCandidateSuggestion(id: string, caption: AICaption) {
-    await update((next) => {
-      const candidate = next.candidates.find(
-        (item) => item.id === id && item.status === "pending",
-      );
-      if (!candidate) throw new Error("这个候选已经被整理过，请刷新后再试。");
-      candidate.title = caption.title;
-      candidate.suggestion = caption.suggestion;
-      candidate.note = caption.note;
-    });
   }
 
   /** P7.1：勾选删除原片时，只删这条记录独有、没有别人引用的素材；视频与照片一视同仁。 */
@@ -809,6 +769,7 @@ export function useWorkspace() {
       next.candidates = next.candidates.filter(gone);
       next.vaccinations = (next.vaccinations ?? []).filter(gone);
     });
+    clearAgentChats(id);
     await collectOrphanMedia(workspace.value);
   }
 
@@ -826,8 +787,8 @@ export function useWorkspace() {
   }
 
   /**
-   * 清理「这次不收录」与删除记录后留下的素材：只删没有任何成长记录或
-   * 待整理候选引用的素材；原片随墓碑回收，服务器副本同步时一并删除。
+   * 清理删除记录后留下的素材：只删没有任何成长记录引用的素材；
+   * 原片随墓碑回收，服务器副本同步时一并删除。
    */
   async function cleanupUnreferencedMedia(): Promise<number> {
     if (!unreferencedMediaIds(workspace.value).length) return 0;
@@ -858,6 +819,7 @@ export function useWorkspace() {
     // 清空本机也清掉家庭密钥，否则下次同步会把服务器上的记录全部拉回来。
     clearSyncConfig();
     clearMediaProgress();
+    clearAgentChats();
   }
 
   /** 把同步结果写回本机：走同一个写入队列，但不盖章，否则合并会被当成新修改推回去。 */
@@ -879,16 +841,42 @@ export function useWorkspace() {
   }
 
   let syncing: Promise<SyncOutcome | null> | null = null;
+  let mediaSyncing: Promise<void> | null = null;
   let syncTimer: ReturnType<typeof setTimeout> | undefined;
 
-  /** 一轮同步。未开启、非 https、离线或本机存储出错时直接返回 null；失败只记在 syncState，不影响本机使用。 */
+  function runBackgroundMediaSync(key: string) {
+    if (mediaSyncing) return mediaSyncing;
+    mediaSyncing = (async () => {
+      try {
+        const media = await syncMedia(workspace.value, key);
+        const currentIds = new Set(workspace.value.media.map((item) => item.id));
+        const activeDownloaded = media.downloaded.filter((id) => currentIds.has(id));
+        if (activeDownloaded.length) {
+          await refreshAttachedMedia(activeDownloaded);
+        }
+      } catch (cause) {
+        writeMediaProgress({
+          ...readMediaProgress(),
+          error:
+            cause instanceof Error && cause.message
+              ? cause.message
+              : "照片同步暂时失败，下次同步会重试；记录同步不受影响。",
+        });
+      } finally {
+        mediaSyncing = null;
+      }
+    })();
+    return mediaSyncing;
+  }
+
   function syncNow(): Promise<SyncOutcome | null> {
-    clearTimeout(syncTimer);
     const config = readSyncConfig();
     if (!config?.enabled || syncUnavailableReason() || storageError.value || loading.value)
       return Promise.resolve(null);
     if (typeof navigator !== "undefined" && navigator.onLine === false)
       return Promise.resolve(null);
+    clearTimeout(syncTimer);
+    syncTimer = undefined;
     syncing ??= (async () => {
       syncState.value.running = true;
       let succeeded = false;
@@ -904,20 +892,7 @@ export function useWorkspace() {
         syncState.value.lastAt = new Date().toISOString();
         syncState.value.error = "";
         succeeded = true;
-        // P7.2：结构化同步成功后才传照片；服务器尚未升级或离线时不影响记录同步。
-        try {
-          const media = await syncMedia(workspace.value, config.key);
-          if (media.downloaded.length)
-            await refreshAttachedMedia(media.downloaded);
-        } catch (cause) {
-          writeMediaProgress({
-            ...readMediaProgress(),
-            error:
-              cause instanceof Error && cause.message
-                ? cause.message
-                : "照片同步暂时失败，下次同步会重试；记录同步不受影响。",
-          });
-        }
+        void runBackgroundMediaSync(config.key);
         return outcome;
       } catch (error) {
         syncState.value.error = error instanceof Error ? error.message : "同步失败，稍后会自动重试。";
@@ -925,9 +900,9 @@ export function useWorkspace() {
       } finally {
         syncState.value.running = false;
         syncing = null;
-        // 本轮同步期间产生的新改动不在已推送的批次里：成功且仍待推时补排一轮。
-        if (succeeded && readSyncConfig()?.enabled && workspace.value.syncDirty?.length)
-          scheduleSync(1000);
+        if (readSyncConfig()?.enabled && workspace.value.syncDirty?.length) {
+          scheduleSync(succeeded ? 1000 : 15_000);
+        }
       }
     })();
     return syncing;
@@ -946,7 +921,6 @@ export function useWorkspace() {
     storageError,
     importing,
     importProgress,
-    pending,
     hasDemo,
     stats,
     load,
@@ -956,8 +930,6 @@ export function useWorkspace() {
     addQuickEntry,
     saveVoiceEntries,
     toggleFavorite,
-    dismiss,
-    applyCandidateSuggestion,
     deleteEntry,
     createRecap,
     addVaccination,

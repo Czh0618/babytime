@@ -45,7 +45,7 @@ export interface AskResult {
 
 export const CONFIRM_EDIT = "要这样改吗？确认后才会保存。";
 
-const MAX_HISTORY_TURNS = 6;
+export const MAX_HISTORY_TURNS = 6;
 
 /** 「问问记录」与助手首页共用：医疗问题不调用模型，其余走带只读工具的 agent。 */
 export async function askRecords(

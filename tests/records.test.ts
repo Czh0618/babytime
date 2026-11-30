@@ -4,7 +4,6 @@ import { dayAge } from "../src/domain/date.ts";
 import { demoWorkspace, emptyWorkspace } from "../src/domain/seed.ts";
 import {
   addDemo,
-  confirmCandidate,
   removeDemo,
   removeEntry,
   validateEntry,
@@ -14,30 +13,6 @@ import {
 test("日龄跨闰日计算，出生当天记为第一天", () => {
   assert.equal(dayAge("2024-02-28", "2024-03-01"), 3);
   assert.equal(dayAge("2026-11-04", "2026-11-04"), 1);
-});
-
-test("重复确认不覆盖家长已经保存的内容，也不生成重复记录", () => {
-  const workspace = demoWorkspace();
-  const candidate = workspace.candidates[0]!;
-  const draft = {
-    title: "我改过的标题",
-    note: "家长备注",
-    capturedAt: candidate.capturedAt,
-    tag: "亲子互动",
-    milestone: false,
-    start: 8,
-    end: 16,
-  };
-  const first = confirmCandidate(workspace, candidate, draft, "confirmed-1");
-  const second = confirmCandidate(
-    workspace,
-    candidate,
-    { ...draft, title: "算法重跑后的标题" },
-    "confirmed-2",
-  );
-  assert.equal(workspace.entries.length, 4);
-  assert.equal(second, first);
-  assert.equal(second.title, "我改过的标题");
 });
 
 test("片段边界非法时不能确认", () => {

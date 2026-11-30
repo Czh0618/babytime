@@ -184,8 +184,8 @@ install_sync() {
     printf 'BABYTIME_MCP_TOKEN=%s\n' "$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')" >> "$SYNC_ENV"
     MCP_TOKEN_CREATED=1
   fi
-  # Records carry local wall-clock times without a zone; MCP queries need the family's zone to know what "today" is.
-  if grep -q '^BABYTIME_MCP_TOKEN=' "$SYNC_ENV" && ! grep -q '^TZ=' "$SYNC_ENV"; then
+  # Records carry local wall-clock times without a zone; proactive reminders and MCP queries need the family's zone to know what "today" is.
+  if ! grep -q '^TZ=' "$SYNC_ENV"; then
     printf 'TZ=Asia/Shanghai\n' >> "$SYNC_ENV"
   fi
   cat > "$SYNC_UNIT" <<UNIT

@@ -6,6 +6,15 @@ import { isWorkspace, parseBackup, parseBackupContent } from "../src/domain/work
 
 function workspaceWithRecap() {
   const workspace = demoWorkspace();
+  workspace.candidates.push({
+    id: "legacy-candidate",
+    mediaIds: [workspace.media[0]!.id],
+    title: "旧候选",
+    note: "",
+    capturedAt: "2026-11-05T10:00",
+    origin: "upload",
+    status: "pending",
+  });
   workspace.recaps.push({
     id: "recap", title: "第一份回顾", entryIds: [workspace.entries[0]!.id],
     dateFrom: "2026-01-01", dateTo: "2026-12-31", createdAt: "2026-11-06T10:00:00Z",

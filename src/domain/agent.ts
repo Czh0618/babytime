@@ -49,6 +49,7 @@ export async function runAgent(options: {
     const reply = await options.chat(messages, round === rounds - 1 ? [] : options.tools);
     if (!reply.toolCalls.length) return { text: reply.content, looked: [...looked] };
     messages.push({ role: "assistant", content: reply.content, tool_calls: reply.toolCalls });
+    let finishedEarly = false;
     for (const call of reply.toolCalls) {
       let args: Record<string, unknown> = {};
       try {
@@ -60,9 +61,10 @@ export async function runAgent(options: {
       }
       const outcome = options.execute(call.function.name, args);
       if (outcome.summary) looked.add(outcome.summary);
-      if (outcome.final) return { text: "", looked: [...looked] };
+      if (outcome.final) finishedEarly = true;
       messages.push({ role: "tool", tool_call_id: call.id, content: outcome.result });
     }
+    if (finishedEarly) return { text: "", looked: [...looked] };
   }
   return { text: AGENT_GAVE_UP, looked: [...looked] };
 }

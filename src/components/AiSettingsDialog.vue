@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { Eye, EyeOff, PlugZap, ShieldCheck, Trash2 } from "@lucide/vue";
 import ModalDialog from "./ModalDialog.vue";
 import {
@@ -36,6 +36,15 @@ onMounted(() => {
   const saved = readAIConfig();
   if (saved) Object.assign(form, saved);
 });
+
+watch(
+  () => [form.baseUrl, form.apiKey, form.model] as const,
+  () => {
+    if (messageKind.value === "success" && message.value.startsWith("连接成功")) {
+      message.value = "";
+    }
+  },
+);
 
 onBeforeUnmount(() => controller?.abort());
 
@@ -89,7 +98,7 @@ function remove() {
     @close="emit('close')"
   >
     <p class="modal-lead">
-      填一个兼容 OpenAI Chat Completions 的模型服务，BabyTime 就能帮你把口述整理成草稿、给素材起名字。不配置也完全可用，语音会走本机规则整理。
+      填写兼容 OpenAI Chat Completions 的模型服务，可用于语音整理、趋势解读、回顾标题和家庭助手。家庭助手查档和修改记录需要模型支持工具调用。
     </p>
 
     <form class="ai-form" @submit.prevent="save">
@@ -156,7 +165,7 @@ function remove() {
             输入框默认明文，方便在手机上切换输入法、用跨设备剪贴板粘贴复杂密钥；点右侧图标可临时隐藏。关闭 iOS 自动大写与自动改写，避免密钥被改错。
           </p>
           <p>
-            AI 只接收你写下的文字，以及素材的文件名、类型和拍摄时间；照片与视频原片始终留在本机。
+            家庭助手调用模型时，可能发送宝宝昵称、月龄、相关记录、近期对话和长期记忆。AI 功能只发送文字和数据，照片与视频原片不发送给模型。
           </p>
           <p>
             浏览器会直连你填写的服务地址。若该服务不允许跨域（CORS），调用会失败，需要换用支持浏览器直连的服务或自建代理。

@@ -15,6 +15,7 @@ const emit = defineEmits<{ close: []; saved: [] }>();
 
 const form = reactive({ key: "", enabled: true });
 const message = ref("");
+const messageKind = ref<"info" | "error">("info");
 const unavailable = syncUnavailableReason();
 
 onMounted(() => {
@@ -28,6 +29,7 @@ function save() {
     emit("saved");
     emit("close");
   } catch (error) {
+    messageKind.value = "error";
     message.value = error instanceof Error ? error.message : "没能保存同步设置。";
   }
 }
@@ -35,6 +37,7 @@ function save() {
 function remove() {
   clearSyncConfig();
   Object.assign(form, { key: "", enabled: true });
+  messageKind.value = "info";
   message.value = "已清除本机的家庭密钥，同步已关闭；本机记录和服务器上的数据都没有动。";
 }
 </script>
@@ -45,7 +48,7 @@ function remove() {
       填入部署时打印的家庭密钥，这台设备就会和家人的设备同步成长记录。同步失败不影响本机使用，联网后会自动重试。
     </p>
     <p class="modal-lead">
-      家庭密钥在部署这个站点的人手里。如果这个站点不是你或家人部署的，这里开启不了同步：换设备请用「家庭」页的导出备份与从备份恢复，或按<a
+      家庭密钥在部署这个站点的人手里。如果这个站点不是你或家人部署的，这里开启不了同步：换设备请用「我的」页的导出备份与从备份恢复，或按<a
         :href="`${PROJECT_URL}#自己部署`"
         target="_blank"
         rel="noopener noreferrer"
@@ -87,7 +90,13 @@ function remove() {
           </p>
         </div>
       </div>
-      <p v-if="message" class="sync-message" role="status">{{ message }}</p>
+      <p
+        v-if="message"
+        :class="['sync-message', { error: messageKind === 'error' }]"
+        :role="messageKind === 'error' ? 'alert' : 'status'"
+      >
+        {{ message }}
+      </p>
       <div class="sync-actions">
         <button class="button button-primary" type="submit" :disabled="!!unavailable">
           <RefreshCw :size="15" />保存并同步

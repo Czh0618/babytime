@@ -87,6 +87,7 @@ export function clearMediaProgress() {
   } catch {
     /* 忽略 */
   }
+  revokeCachedOriginals();
   mediaSyncState.value = emptyProgress();
 }
 
@@ -192,23 +193,48 @@ export async function downloadMedia(
 
 /** 点开大图 / 详情页时按需拉原片并缓存；返回的对象 URL 只存在本次会话。 */
 const remoteOriginals = ref<Record<string, string>>({});
+const inFlightOriginals = new Map<string, Promise<string>>();
+
 export function resolvedOriginalUrl(id: string): string | undefined {
   return remoteOriginals.value[id];
+}
+
+export function revokeCachedOriginals(ids?: string[]) {
+  const current = remoteOriginals.value;
+  const targets = ids ?? Object.keys(current);
+  if (!targets.length) return;
+  const next = { ...current };
+  for (const id of targets) {
+    const url = next[id];
+    if (url && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      URL.revokeObjectURL(url);
+    }
+    delete next[id];
+  }
+  remoteOriginals.value = next;
 }
 
 export async function ensureRemoteOriginal(media: MediaAsset): Promise<string> {
   if (media.url) return media.url;
   const cached = resolvedOriginalUrl(media.id);
   if (cached) return cached;
+  const pending = inFlightOriginals.get(media.id);
+  if (pending) return pending;
   const config = readSyncConfig();
   if (!config?.enabled || syncUnavailableReason() || !isSyncableMedia(media))
     throw new Error("这台设备上没有原片，也没有开启照片同步。");
-  const blob = await downloadMedia(config.key, media.id, "original");
-  const stored = await readMedia(media.id);
-  await storeMedia(media.id, blob, stored?.thumbnail);
-  const url = URL.createObjectURL(blob);
-  remoteOriginals.value = { ...remoteOriginals.value, [media.id]: url };
-  return url;
+  const task = (async () => {
+    const blob = await downloadMedia(config.key, media.id, "original");
+    const stored = await readMedia(media.id);
+    await storeMedia(media.id, blob, stored?.thumbnail);
+    const url = URL.createObjectURL(blob);
+    remoteOriginals.value = { ...remoteOriginals.value, [media.id]: url };
+    return url;
+  })().finally(() => {
+    inFlightOriginals.delete(media.id);
+  });
+  inFlightOriginals.set(media.id, task);
+  return task;
 }
 
 export interface MediaSyncResult {

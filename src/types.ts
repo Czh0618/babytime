@@ -1,7 +1,7 @@
 import type { CareObservation } from "./domain/care-types";
 import type { PreparedMedia } from "./lib/media";
 
-export type Tab = "time" | "health" | "inbox" | "recap" | "family";
+export type Tab = "time" | "health" | "recap" | "family";
 export type MediaTheme = "sand" | "sage" | "rose";
 
 /** P7.1：一条记录最多 9 张照片，第一张是封面；含视频时只能是 1 个素材。 */

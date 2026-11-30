@@ -1,18 +1,29 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch, type Component } from "vue";
+import { computed, nextTick, onMounted, ref, watch, type Component } from "vue";
 import {
   Baby,
+  Bell,
+  BookmarkCheck,
+  Brain,
   ChartColumn,
+  HeartPulse,
   Mic,
   Milk,
   Moon,
   NotebookPen,
   Pill,
+  RefreshCw,
   Ruler,
   SendHorizontal,
   Syringe,
   Thermometer,
 } from "@lucide/vue";
+import type {
+  BotAction,
+  BotCard,
+  BotMemorySummary,
+  BotMessage,
+} from "../../server/bot/types";
 import type { GrowthEntry } from "../types";
 import type { VoiceDraft } from "../domain/care-types";
 import { classifyHomeInput, type AgentCard } from "../domain/agent";
@@ -20,19 +31,46 @@ import { canDirectSaveVoice } from "../domain/voice-direct";
 import { describeCare } from "../domain/care-records";
 import { formatTime, localDate } from "../domain/date";
 import { createId } from "../domain/id";
-import { aiErrorMessage } from "../lib/ai-service";
+import { aiAvailable, aiErrorMessage } from "../lib/ai-service";
 import type { EditProposal } from "../domain/agent-edit";
-import { askRecords, type AskTurn } from "../lib/ask-records";
+import { askRecords } from "../lib/ask-records";
+import {
+  readAgentChat,
+  writeAgentChat,
+  type AgentChatCard as Card,
+  type AgentMessage as Message,
+} from "../lib/agent-chat";
+import {
+  cancelBotActionApi,
+  confirmBotActionApi,
+  deleteBotMemoryApi,
+  fetchBotFeed,
+  fetchBotStatus,
+  markBotFeedRead,
+  sendBotChat,
+  undoBotActionApi,
+} from "../lib/bot-service";
+import { SyncApiError } from "../lib/sync-service";
+import {
+  initialAssistantChannel,
+  isAssistantBusy,
+  isCloudChannelVisible,
+  transitionAssistantChannel,
+  type AssistantActivity,
+  type AssistantChannelEvent,
+} from "../domain/assistant-state";
+import BotMemoryDialog from "./BotMemoryDialog.vue";
+import BotRulesDialog from "./BotRulesDialog.vue";
 
 const props = defineProps<{
+  profileId: string;
   entries: GrowthEntry[];
   ageMonths?: number;
   babyName?: string;
-  /** 刚直存的那一批，12 秒内可撤销或修改。 */
   recent?: { id: string } | null;
-  /** 直存一批本机规则解析出的草稿；返回是否成功。 */
+  syncEnabled?: boolean;
+  onPullSync?: () => Promise<void>;
   save: (drafts: VoiceDraft[], batchId: string) => Promise<boolean>;
-  /** 家长确认后保存一条修改草稿；返回是否成功。 */
   applyEdit: (proposal: EditProposal) => Promise<boolean>;
 }>();
 const emit = defineEmits<{
@@ -43,7 +81,7 @@ const emit = defineEmits<{
   edit: [id: string];
 }>();
 
-const ICONS: Record<AgentCard["kind"], Component> = {
+const ICONS: Record<AgentCard["kind"] | "health" | "memory", Component> = {
   feeding: Milk,
   sleep: Moon,
   diaper: Baby,
@@ -53,36 +91,46 @@ const ICONS: Record<AgentCard["kind"], Component> = {
   vaccination: Syringe,
   note: NotebookPen,
   stat: ChartColumn,
+  health: HeartPulse,
+  memory: BookmarkCheck,
 };
 const MAX_TODAY_CARDS = 8;
 
-interface Card extends AgentCard {
-  entry?: GrowthEntry;
-}
-interface Message {
-  id: string;
-  from: "parent" | "agent";
-  text: string;
-  cards?: Card[];
-  note?: string;
-  /** 说不清是记录还是提问时，让家长二选一。 */
-  choiceFor?: string;
-  failed?: boolean;
-  toClassic?: boolean;
-  /** 等家长确认的修改草稿。 */
-  proposal?: EditProposal;
-  edited?: boolean;
+const input = ref("");
+const channel = ref(initialAssistantChannel(Boolean(props.syncEnabled)));
+const activity = ref<AssistantActivity>({ kind: "idle" });
+const cloudError = ref("");
+const cloudMessages = ref<BotMessage[]>([]);
+const memoryDialogOpen = ref(false);
+const rulesDialogOpen = ref(false);
+const optimisticChatIds = new Set<string>();
+
+function sendChannel(event: AssistantChannelEvent) {
+  channel.value = transitionAssistantChannel(channel.value, event);
 }
 
-const input = ref("");
-const busy = ref(false);
-const messages = ref<Message[]>([]);
+const cloudMode = computed(() => isCloudChannelVisible(channel.value));
+const probingCloud = computed(() => channel.value.mode === "probing_cloud");
+const busy = computed(() => isAssistantBusy(channel.value, activity.value));
+const sendingChat = computed(() => activity.value.kind === "sending_chat");
+const usingClientModel = computed(
+  () =>
+    channel.value.mode === "cloud_ready" && channel.value.clientModelSupported && aiAvailable(),
+);
+
+const saved = readAgentChat(props.profileId);
+const messages = ref<Message[]>(saved.messages);
 const lastSaved = ref<string>();
-const turns: AskTurn[] = [];
+const turns = saved.turns;
+watch(messages, () => writeAgentChat(props.profileId, { messages: messages.value, turns }), { deep: true });
+const entryById = computed(() => new Map(props.entries.map((entry) => [entry.id, entry])));
+const entryOf = (card: { entryId?: string }) => (card.entryId ? entryById.value.get(card.entryId) : undefined);
 const log = ref<HTMLElement>();
 
-const today = localDate();
-const datedTime = (at: string) => `${at.startsWith(today) ? "" : `${at.slice(5, 10)} `}${formatTime(at)}`;
+const datedTime = (at: string) => {
+  const currentDay = localDate();
+  return `${at.startsWith(currentDay) ? "" : `${at.slice(5, 10)} `}${formatTime(at)}`;
+};
 const careCard = (care: NonNullable<GrowthEntry["care"]>, at: string): Card => ({
   kind: care.kind,
   title: `${datedTime(at)} ${describeCare(care).replace(/^已记录/, "")}`.trim(),
@@ -90,39 +138,134 @@ const careCard = (care: NonNullable<GrowthEntry["care"]>, at: string): Card => (
 const entryCard = (entry: GrowthEntry, summary?: string): Card => ({
   ...careCard(entry.care!, entry.capturedAt),
   ...(summary ? { title: `${datedTime(entry.capturedAt)} ${summary}` } : {}),
-  entry,
+  entryId: entry.id,
 });
 
-/** 打开时今天已有的记录固定排在最前；之后新记的出现在对话里，不重复。 */
-const openedWith = new Set(
-  props.entries.filter((entry) => entry.care && entry.capturedAt.startsWith(today)).map((entry) => entry.id),
-);
-const todayCards = computed(() =>
-  props.entries
-    .filter((entry) => openedWith.has(entry.id) && entry.care)
+const todayCards = computed(() => {
+  const currentDay = localDate();
+  return props.entries
+    .filter((entry) => entry.care && entry.capturedAt.startsWith(currentDay))
     .sort((a, b) => a.capturedAt.localeCompare(b.capturedAt))
-    .map((entry) => entryCard(entry)),
-);
-const feed = computed<Message[]>(() => {
-  const cards = todayCards.value;
-  if (!cards.length) return messages.value;
-  const hidden = cards.length - MAX_TODAY_CARDS;
-  return [
-    {
-      id: "today",
-      from: "agent",
-      text: `今天已记 ${cards.length} 条`,
-      cards: cards.slice(-MAX_TODAY_CARDS),
-      note: hidden > 0 ? `更早的 ${hidden} 条在经典模式的时间轴里。点一条可以查看和修改。` : "点一条可以查看和修改。",
-    },
-    ...messages.value,
-  ];
+    .map((entry) => entryCard(entry));
+});
+
+interface FeedItem {
+  id: string;
+  from: "parent" | "agent";
+  text: string;
+  cards?: Array<BotCard | Card>;
+  note?: string;
+  choiceFor?: string;
+  failed?: boolean;
+  toClassic?: boolean;
+  proposal?: EditProposal;
+  edited?: boolean;
+  proactive?: boolean;
+  action?: BotAction;
+  savedMemories?: BotMemorySummary[];
+}
+
+function toFeedNote(msg: BotMessage): string {
+  if (msg.source === "proactive") return "主动提醒 · 来自同步服务";
+  const parts: string[] = [];
+  if (msg.meta?.looked?.length) parts.push(...msg.meta.looked);
+  if (msg.meta?.local) parts.push("规则直答");
+  if (msg.action?.status === "applied") parts.push("已保存并同步");
+  if (msg.action?.status === "cancelled") parts.push("已取消");
+  if (msg.action?.status === "undone") parts.push("已撤销");
+  return parts.join(" · ");
+}
+
+const feed = computed<FeedItem[]>(() => {
+  const todayItems: FeedItem[] = todayCards.value.length
+    ? [
+        {
+          id: "today",
+          from: "agent",
+          text: `今天已记 ${todayCards.value.length} 条`,
+          cards: todayCards.value.slice(-MAX_TODAY_CARDS),
+          note:
+            todayCards.value.length > MAX_TODAY_CARDS
+              ? `更早的 ${todayCards.value.length - MAX_TODAY_CARDS} 条在经典模式的时间轴里。点一条可以查看和修改。`
+              : "点一条可以查看和修改。",
+        },
+      ]
+    : [];
+
+  if (cloudMode.value) {
+    const mapped: FeedItem[] = cloudMessages.value.map((msg) => ({
+      id: msg.id,
+      from: msg.role === "user" ? "parent" : "agent",
+      text: msg.content,
+      cards: msg.cards,
+      note: msg.role === "assistant" ? toFeedNote(msg) : undefined,
+      proactive: msg.source === "proactive",
+      action: msg.action,
+      savedMemories: msg.meta?.savedMemories,
+    }));
+    return [...todayItems, ...mapped];
+  }
+  return [...todayItems, ...messages.value];
 });
 
 const scrollToEnd = () =>
   nextTick(() => log.value?.lastElementChild?.scrollIntoView({ block: "end", behavior: "smooth" }));
-// 「正在看记录…」消失后页面会变矮，回答落定时再滚一次，确认按钮才不会被输入栏挡住。
-watch(busy, scrollToEnd, { flush: "post" });
+watch(sendingChat, scrollToEnd, { flush: "post" });
+
+let loadSeq = 0;
+
+async function loadCloudBot() {
+  const seq = ++loadSeq;
+  if (!props.syncEnabled) {
+    cloudError.value = "";
+    sendChannel({ type: "SYNC_TOGGLED", enabled: false });
+    return;
+  }
+  sendChannel({ type: "PROBE_STARTED" });
+  const targetBabyId = props.profileId;
+  try {
+    const status = await fetchBotStatus();
+    const res = await fetchBotFeed(targetBabyId);
+    if (seq !== loadSeq || targetBabyId !== props.profileId) return;
+    sendChannel({ type: "PROBE_SUCCEEDED", clientModelSupported: status.clientModelSupported === true });
+    const serverIds = new Set(res.messages.map((item) => item.id));
+    const inFlight = cloudMessages.value.filter(
+      (item) => optimisticChatIds.has(item.id) && !serverIds.has(item.id),
+    );
+    cloudMessages.value = [...res.messages, ...inFlight].sort((a, b) => a.createdMs - b.createdMs);
+    cloudError.value = "";
+    if (res.unread > 0) {
+      void markBotFeedRead(targetBabyId);
+    }
+    void scrollToEnd();
+  } catch (err) {
+    if (seq !== loadSeq) return;
+    if (err instanceof SyncApiError && (err.status === 404 || err.status === 405)) {
+      cloudError.value = "";
+      sendChannel({ type: "PROBE_UNSUPPORTED" });
+      return;
+    }
+    const reason = err instanceof Error ? err.message : "暂时连不上同步服务。";
+    cloudError.value = reason;
+    sendChannel({ type: "PROBE_FAILED", reason });
+  }
+}
+
+watch(() => [props.syncEnabled, props.profileId] as const, ([enabled]) => {
+  sendChannel({ type: "SYNC_TOGGLED", enabled: Boolean(enabled) });
+  void loadCloudBot();
+});
+
+onMounted(() => {
+  if (props.syncEnabled) void loadCloudBot();
+  else if (messages.value.length) scrollToEnd();
+});
+
+function clearChat() {
+  messages.value = [];
+  turns.length = 0;
+  lastSaved.value = undefined;
+}
 
 function push(message: Omit<Message, "id">) {
   const id = createId();
@@ -132,7 +275,7 @@ function push(message: Omit<Message, "id">) {
 }
 
 async function ask(text: string, edit = false) {
-  busy.value = true;
+  activity.value = { kind: "sending_chat" };
   try {
     const result = await askRecords(text, {
       entries: props.entries,
@@ -150,16 +293,18 @@ async function ask(text: string, edit = false) {
       note: result.local
         ? "本机直接算的，没有调用模型。"
         : !result.usedAi
-        ? "固定回复，没有调用模型。"
-        : [
-            ...result.looked,
-            result.degraded ? "当前模型不支持查逐条记录，只发了按天汇总" : "",
-          ].filter(Boolean).join("；"),
+          ? "固定回复，没有调用模型。"
+          : [
+              ...result.looked,
+              result.degraded ? "当前模型不支持查逐条记录，只发了按天汇总" : "",
+            ]
+              .filter(Boolean)
+              .join("；"),
     });
   } catch (cause) {
     push({ from: "agent", text: aiErrorMessage(cause), failed: true, toClassic: true });
   } finally {
-    busy.value = false;
+    activity.value = { kind: "idle" };
   }
 }
 
@@ -169,7 +314,7 @@ async function record(text: string, drafts: VoiceDraft[]) {
     emit("voice", text);
     return;
   }
-  busy.value = true;
+  activity.value = { kind: "sending_chat" };
   try {
     if (await props.save(drafts, createId()))
       lastSaved.value = push({
@@ -179,48 +324,192 @@ async function record(text: string, drafts: VoiceDraft[]) {
       });
     else push({ from: "agent", text: "这次没能保存，请再试一次。", failed: true });
   } finally {
-    busy.value = false;
+    activity.value = { kind: "idle" };
   }
 }
 
-function undo(message: Message) {
-  emit("undo", props.recent!.id);
+function undo(message: FeedItem) {
+  if (!props.recent) return;
+  emit("undo", props.recent.id);
   lastSaved.value = undefined;
-  message.text = message.edited ? "已撤销这次修改。" : "已撤销，没有保存。";
-  message.cards = undefined;
+  const target = messages.value.find((m) => m.id === message.id);
+  if (target) {
+    target.text = target.edited ? "已撤销这次修改。" : "已撤销，没有保存。";
+    target.cards = undefined;
+  }
 }
 
-async function confirmEdit(message: Message) {
+async function confirmEdit(message: FeedItem) {
   const proposal = message.proposal!;
-  busy.value = true;
+  activity.value = { kind: "resolving_action", actionId: message.id, op: "confirm" };
   try {
     if (!(await props.applyEdit(proposal))) {
       push({ from: "agent", text: "这次没能保存修改，请再试一次。", failed: true });
       return;
     }
-    message.proposal = undefined;
-    message.edited = true;
-    message.text = "已修改";
-    message.note = undefined;
-    message.cards = [careCard(proposal.draft.care!, proposal.draft.capturedAt)];
-    lastSaved.value = message.id;
+    const target = messages.value.find((m) => m.id === message.id);
+    if (target) {
+      target.proposal = undefined;
+      target.edited = true;
+      target.text = "已修改";
+      target.note = undefined;
+      target.cards = [careCard(proposal.draft.care!, proposal.draft.capturedAt)];
+      lastSaved.value = target.id;
+    }
   } finally {
-    busy.value = false;
+    activity.value = { kind: "idle" };
   }
 }
 
-function cancelEdit(message: Message) {
-  message.proposal = undefined;
-  message.text = "已取消，没有修改。";
-  message.note = undefined;
+function cancelEdit(message: FeedItem) {
+  const target = messages.value.find((m) => m.id === message.id);
+  if (!target) return;
+  target.proposal = undefined;
+  target.text = "已取消，没有修改。";
+  target.note = undefined;
+}
+
+async function submitCloud(text: string) {
+  activity.value = { kind: "sending_chat" };
+  cloudError.value = "";
+  const optimisticId = createId();
+  optimisticChatIds.add(optimisticId);
+  cloudMessages.value.push({
+    id: optimisticId,
+    babyId: props.profileId,
+    role: "user",
+    content: text,
+    cards: [],
+    actionId: null,
+    source: "chat",
+    meta: {},
+    createdMs: Date.now(),
+    readMs: Date.now(),
+  });
+  void scrollToEnd();
+  try {
+    const res = await sendBotChat(props.profileId, text);
+    optimisticChatIds.delete(optimisticId);
+    if (channel.value.mode === "cloud_degraded") {
+      sendChannel({ type: "PROBE_SUCCEEDED", clientModelSupported: channel.value.clientModelSupported });
+    }
+    const confirmed = [res.userMessage, res.assistantMessage];
+    const replacedIds = new Set([optimisticId, ...confirmed.map((message) => message.id)]);
+    cloudMessages.value = [
+      ...cloudMessages.value.filter((message) => !replacedIds.has(message.id)),
+      ...confirmed,
+    ].sort((a, b) => a.createdMs - b.createdMs);
+    if (res.syncNow !== null) {
+      try {
+        await props.onPullSync?.();
+      } catch {
+        cloudError.value = "云端已处理，本机同步暂时失败。";
+      }
+    }
+    void scrollToEnd();
+  } catch (err) {
+    optimisticChatIds.delete(optimisticId);
+    cloudMessages.value = cloudMessages.value.filter((m) => m.id !== optimisticId);
+    const isOfflineFailure =
+      err instanceof SyncApiError && (err.status === undefined || err.status >= 500);
+    if (isOfflineFailure) {
+      const intent = classifyHomeInput(text);
+      if (intent.kind === "record" && canDirectSaveVoice(intent.drafts, "local")) {
+        const savedOffline = await props.save(intent.drafts, createId());
+        if (savedOffline) {
+          const reason = "当前连不上同步服务，已先记在本机，恢复连接后会自动同步。";
+          cloudError.value = reason;
+          sendChannel({ type: "PROBE_FAILED", reason });
+          return;
+        }
+      }
+    }
+    if (!input.value.trim()) input.value = text;
+    const reason = err instanceof Error ? err.message : "发送失败，请重试。";
+    cloudError.value = reason;
+    if (isOfflineFailure) sendChannel({ type: "PROBE_FAILED", reason });
+  } finally {
+    activity.value = { kind: "idle" };
+  }
+}
+
+async function handleCloudAction(action: BotAction, op: "confirm" | "cancel" | "undo") {
+  if (busy.value) return;
+  activity.value = { kind: "resolving_action", actionId: action.id, op };
+  cloudError.value = "";
+  try {
+    const res =
+      op === "confirm"
+        ? await confirmBotActionApi(action.id)
+        : op === "cancel"
+          ? await cancelBotActionApi(action.id)
+          : await undoBotActionApi(action.id);
+    cloudMessages.value = cloudMessages.value.map((msg) => {
+      if (msg.actionId !== action.id) return msg;
+      if (res.message) return res.message;
+      return { ...msg, action: res.action };
+    });
+    if (res.syncNow !== null) {
+      try {
+        await props.onPullSync?.();
+      } catch {
+        cloudError.value = "云端已处理，本机同步暂时失败。";
+      }
+    }
+  } catch (err) {
+    cloudError.value = err instanceof Error ? err.message : "操作失败。";
+  } finally {
+    activity.value = { kind: "idle" };
+  }
+}
+
+function removeMemoryFromMessages(memoryId: string) {
+  cloudMessages.value = cloudMessages.value.map((msg) => {
+    if (!msg.meta?.savedMemories?.some((mem) => mem.id === memoryId)) return msg;
+    return {
+      ...msg,
+      cards: msg.cards.filter((card) => card.kind !== "memory"),
+      meta: {
+        ...msg.meta,
+        savedMemories: msg.meta.savedMemories.filter((mem) => mem.id !== memoryId),
+      },
+    };
+  });
+}
+
+async function undoCloudMemory(memoryId: string) {
+  if (busy.value) return;
+  activity.value = { kind: "revoking_memory", memoryId };
+  try {
+    await deleteBotMemoryApi(memoryId);
+    removeMemoryFromMessages(memoryId);
+  } catch (err) {
+    if (err instanceof SyncApiError && err.status === 404) {
+      removeMemoryFromMessages(memoryId);
+    } else {
+      cloudError.value = err instanceof Error ? err.message : "撤回记忆失败。";
+    }
+  } finally {
+    activity.value = { kind: "idle" };
+  }
+}
+
+function askAboutProactive(item: FeedItem) {
+  input.value = `关于刚才的提醒「${item.text.slice(0, 30)}」，`;
 }
 
 async function submit() {
   const text = input.value.trim();
   if (!text || busy.value) return;
   input.value = "";
-  // 一次只留一个修改草稿：说了新的话，之前没确认的就作废。
-  messages.value.filter((message) => message.proposal).forEach(cancelEdit);
+  if (cloudMode.value) {
+    await submitCloud(text);
+    return;
+  }
+  messages.value.forEach((m) => {
+    if (m.proposal) cancelEdit(m);
+    if (m.choiceFor) m.choiceFor = undefined;
+  });
   push({ from: "parent", text });
   const intent = classifyHomeInput(text);
   if (intent.kind === "ask") await ask(text);
@@ -235,34 +524,78 @@ async function submit() {
   else push({ from: "agent", text: "这句是要记下来，还是想问记录？", choiceFor: text });
 }
 
-function choose(message: Message, action: "record" | "ask") {
+function choose(message: FeedItem, action: "record" | "ask") {
   const text = message.choiceFor!;
-  message.choiceFor = undefined;
+  const target = messages.value.find((m) => m.id === message.id);
+  if (target) target.choiceFor = undefined;
   if (action === "record") emit("voice", text);
   else void ask(text);
 }
 </script>
 
 <template>
-  <section class="agent-home" aria-label="助手">
+  <section
+    class="agent-home"
+    aria-label="助手"
+    :data-agent-mode="channel.mode"
+    :data-agent-activity="activity.kind"
+  >
+    <div v-if="cloudMode" class="cloud-toolbar">
+      <span class="cloud-badge">
+        Personal Agent ·
+        {{
+          channel.mode === "cloud_degraded"
+            ? "离线暂存模式"
+            : usingClientModel
+              ? "使用本机配置的模型"
+              : "规则模式"
+        }}
+      </span>
+      <div class="cloud-tools">
+        <button class="button button-ghost small" type="button" @click="memoryDialogOpen = true">
+          <Brain :size="15" />记忆
+        </button>
+        <button class="button button-ghost small" type="button" @click="rulesDialogOpen = true">
+          <Bell :size="15" />提醒
+        </button>
+        <button class="icon-button" type="button" aria-label="刷新云端对话" :disabled="busy" @click="loadCloudBot">
+          <RefreshCw :size="15" />
+        </button>
+      </div>
+    </div>
+    <p v-if="cloudError" class="form-error" role="alert">{{ cloudError }}</p>
     <div ref="log" class="agent-log" role="log" aria-live="polite">
-      <p v-if="!messages.length" class="agent-empty">
-        说一句就记下，问一句就查记录。提问会把相关记录的时间和数量发给你配置的模型，不发备注、原话、姓名和照片；不给医疗建议。
+      <p v-if="probingCloud" class="agent-empty">正在连接同步助手…</p>
+      <p v-else-if="!cloudMode && !messages.length" class="agent-empty">
+        说一句就记下，问一句就查记录。提问会把相关记录的时间和数量发给你配置的模型，不发备注、原话、姓名和照片；不给医疗建议。对话只留在这台设备上，可以随时清空。
       </p>
+      <p v-else-if="cloudMode && !cloudMessages.length" class="agent-empty">
+        这是与同步服务相连的家庭 Personal Agent：可以随时对话记录与修改、记住宝宝偏好与辅食反应，并定时发送日报和疫苗儿保提醒。不给医疗诊断与剂量建议。
+      </p>
+      <button
+        v-else-if="!cloudMode && !probingCloud"
+        class="button button-ghost small agent-clear"
+        type="button"
+        :disabled="busy"
+        @click="clearChat"
+      >
+        清空对话
+      </button>
       <div
         v-for="message in feed"
         :key="message.id"
-        :class="['agent-bubble', message.from, { failed: message.failed }]"
+        :class="['agent-bubble', message.from, { failed: message.failed, proactive: message.proactive }]"
       >
+        <span v-if="message.proactive" class="proactive-tag">主动提醒</span>
         <p>{{ message.text }}</p>
         <ul v-if="message.cards?.length" class="agent-cards">
           <li v-for="(card, index) in message.cards" :key="index">
             <component
-              :is="card.entry ? 'button' : 'div'"
+              :is="entryOf(card) ? 'button' : 'div'"
               class="agent-card"
-              :type="card.entry ? 'button' : undefined"
+              :type="entryOf(card) ? 'button' : undefined"
               :data-care="card.kind"
-              @click="card.entry && emit('open', card.entry)"
+              @click="entryOf(card) && emit('open', entryOf(card)!)"
             >
               <component :is="ICONS[card.kind]" :size="18" aria-hidden="true" />
               <span v-if="card.kind === 'stat' && card.detail">
@@ -277,6 +610,60 @@ function choose(message: Message, action: "record" | "ask") {
           </li>
         </ul>
         <small v-if="message.note">{{ message.note }}</small>
+        <dl v-if="message.action?.status === 'pending' && message.action.actionKind === 'update'" class="agent-diff">
+          <dt>原来</dt>
+          <dd>{{ message.action.beforeSummary }}</dd>
+          <dt>改为</dt>
+          <dd>{{ message.action.afterSummary }}</dd>
+        </dl>
+        <div v-if="message.action?.status === 'pending'" class="agent-actions">
+          <button
+            class="button button-primary small"
+            type="button"
+            :disabled="busy"
+            @click="handleCloudAction(message.action!, 'confirm')"
+          >
+            {{ message.action.actionKind === 'delete' ? '确认删除' : '确认保存' }}
+          </button>
+          <button
+            class="button button-secondary small"
+            type="button"
+            :disabled="busy"
+            @click="handleCloudAction(message.action!, 'cancel')"
+          >
+            取消
+          </button>
+        </div>
+        <div v-else-if="message.action?.status === 'applied'" class="agent-actions">
+          <button
+            class="button button-secondary small"
+            type="button"
+            :disabled="busy"
+            @click="handleCloudAction(message.action!, 'undo')"
+          >
+            撤销
+          </button>
+        </div>
+        <div v-if="message.savedMemories?.length" class="agent-actions">
+          <button
+            v-for="mem in message.savedMemories"
+            :key="mem.id"
+            class="button button-secondary small"
+            type="button"
+            :disabled="busy"
+            @click="undoCloudMemory(mem.id)"
+          >
+            撤回记忆
+          </button>
+          <button class="button button-ghost small" type="button" @click="memoryDialogOpen = true">
+            管理记忆
+          </button>
+        </div>
+        <div v-if="message.proactive" class="agent-actions">
+          <button class="button button-secondary small" type="button" @click="askAboutProactive(message)">
+            针对这条追问
+          </button>
+        </div>
         <dl v-if="message.proposal" class="agent-diff">
           <dt>原来</dt>
           <dd>{{ message.proposal.before }}</dd>
@@ -291,7 +678,7 @@ function choose(message: Message, action: "record" | "ask") {
           <button class="button button-secondary small" type="button" @click="choose(message, 'record')">记下来</button>
           <button class="button button-secondary small" type="button" @click="choose(message, 'ask')">问一问</button>
         </div>
-        <div v-if="recent && message.id === lastSaved" class="agent-actions">
+        <div v-if="!cloudMode && recent && message.id === lastSaved" class="agent-actions">
           <button class="button button-secondary small" type="button" @click="undo(message)">撤销</button>
           <button class="button button-secondary small" type="button" @click="emit('edit', recent.id)">修改</button>
         </div>
@@ -299,14 +686,14 @@ function choose(message: Message, action: "record" | "ask") {
           <button class="button button-secondary small" type="button" @click="emit('classic')">切回经典模式</button>
         </div>
       </div>
-      <p v-if="busy" class="agent-bubble agent pending">正在看记录…</p>
+      <p v-if="sendingChat" class="agent-bubble agent pending">正在思考与处理…</p>
     </div>
     <form class="agent-input" @submit.prevent="submit()">
       <input
         v-model="input"
-        maxlength="200"
+        maxlength="400"
         enterkeyhint="send"
-        placeholder="说一句或问一句…"
+        placeholder="说一句、问一句，或说「记住：…」"
         aria-label="记录或提问"
       />
       <button class="agent-icon" type="button" aria-label="语音记录" @click="emit('voice')">
@@ -316,6 +703,18 @@ function choose(message: Message, action: "record" | "ask") {
         <SendHorizontal :size="20" aria-hidden="true" />
       </button>
     </form>
+    <BotMemoryDialog
+      v-if="memoryDialogOpen"
+      :baby-id="profileId"
+      :baby-name="babyName"
+      @close="memoryDialogOpen = false"
+    />
+    <BotRulesDialog
+      v-if="rulesDialogOpen"
+      :baby-id="profileId"
+      @close="rulesDialogOpen = false"
+      @updated="loadCloudBot()"
+    />
   </section>
 </template>
 
@@ -325,6 +724,26 @@ function choose(message: Message, action: "record" | "ask") {
   grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   min-width: 0;
+}
+.cloud-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cloud-badge {
+  color: var(--muted);
+  font-size: var(--font-xs);
+}
+.cloud-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.cloud-tools .button,
+.cloud-tools .icon-button {
+  min-height: 44px;
 }
 .agent-log {
   display: flex;
@@ -342,6 +761,9 @@ function choose(message: Message, action: "record" | "ask") {
   font-size: 13px;
   line-height: 1.8;
 }
+.agent-clear {
+  align-self: center;
+}
 .agent-bubble {
   max-width: 88%;
   margin: 0;
@@ -353,6 +775,19 @@ function choose(message: Message, action: "record" | "ask") {
 }
 .agent-bubble.agent {
   align-self: flex-start;
+}
+.agent-bubble.proactive {
+  border: 1px solid var(--sticker-border);
+}
+.proactive-tag {
+  display: inline-block;
+  margin-bottom: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--tint);
+  color: var(--accent);
+  font-size: var(--font-xs);
+  font-weight: 600;
 }
 .agent-bubble p {
   margin: 0;
@@ -440,6 +875,8 @@ button.agent-card {
 }
 .agent-actions {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
   margin-top: 8px;
 }

@@ -78,6 +78,14 @@ ip-https 部署后，80 端口只保留证书自动续期的验证路径，其�
 - 时区：记录里的时间不带时区。开启时会在 `/etc/babytime-sync.env` 写入 `TZ=Asia/Shanghai` 用来判断「今天」；不在这个时区就改这一行，再 `sudo systemctl restart babytime-sync`。
 - 关闭或换令牌：删掉 `/etc/babytime-sync.env` 里 `BABYTIME_MCP_TOKEN` 那一行，`sudo systemctl restart babytime-sync`，端点随即返回 404。要重新生成，再带着 `DEPLOY_MCP=1` 部署一次。
 
+### 家庭 Personal Agent / Bot（随同步服务内置）
+
+开启多设备同步后，同步服务内置 `/sync/bot/*` 接口，为全家人提供云端助手对话、长期记忆（偏好/辅食/作息/分工）以及后台定时提醒（每日照护日报、交接班摘要、疫苗与儿保到期、长睡眠提醒）。离线或未开同步时，前端「今天 → 助手」自动回到纯本机模式。
+
+- 基础能力包括规则记账、固定问答、共享记忆和定时提醒。
+- 自由对话与查改档案复用当前设备「我的 → AI 辅助整理」里已启用的模型。模型需要支持 OpenAI Chat Completions 的工具调用，浏览器直接发起模型请求，API 密钥保存在本机。
+- 后台日报和提醒由同步服务按规则生成。升级时一并部署前端与同步服务，旧版模型环境变量 `BABYTIME_BOT_LLM_*` 可以从 `/etc/babytime-sync.env` 删除。
+
 ## 当前可用
 
 - 语音重点入口：接入浏览器中文语音识别，实时转写、停止或取消、编辑文字，用本机规则或 AI 整理为多条照护草稿，再确认保存。

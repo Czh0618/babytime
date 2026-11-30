@@ -17,6 +17,15 @@ import { join } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { handleMcp, type McpData } from "./mcp.ts";
+import {
+  BotWriteConflict,
+  createBotRouter,
+  openBotStore,
+  runProactiveTick,
+  type BotDataSnapshot,
+  type BotPushFn,
+  type BotStore,
+} from "./bot/index.ts";
 
 export const VERSION = "2";
 export const MAX_BODY = 1024 * 1024;
@@ -106,6 +115,9 @@ export function openStore(
       "select payload from records where kind = 'media' and id = ? and deleted = 0",
     ),
     entries: db.prepare("select payload from records where kind = 'entry' and deleted = 0"),
+    vaccinations: db.prepare(
+      "select payload from records where kind = 'vaccination' and deleted = 0",
+    ),
   };
   // 服务端时钟严格递增：同一毫秒内的多次写入也能被 since 区分开。
   let last = Number((q.maxMs.get() as Row | undefined)?.m ?? 0);
@@ -150,7 +162,7 @@ export function openStore(
   function push({ deviceId, records = [], singletons = {} }: PushBody) {
     const rejected: Array<{ kind: string; id: string }> = [];
     let applied = 0;
-    db.exec("begin");
+    db.exec("savepoint sync_push");
     try {
       for (const item of records) {
         const payload = item.deleted ? null : JSON.stringify(item.payload);
@@ -169,9 +181,9 @@ export function openStore(
         q.putSingleton.run(key, payload, tick(), deviceId);
         applied++;
       }
-      db.exec("commit");
+      db.exec("release sync_push");
     } catch (error) {
-      db.exec("rollback");
+      db.exec("rollback to sync_push; release sync_push");
       throw error;
     }
     return { now: last, applied, rejected };
@@ -185,6 +197,11 @@ export function openStore(
 
   function blob(id: string, variant: MediaVariant): BlobRow | undefined {
     return q.blob.get(id, variant) as BlobRow | undefined;
+  }
+
+  function isMediaDeleted(id: string): boolean {
+    const row = q.record.get("media", id) as Row | undefined;
+    return Boolean(row?.deleted);
   }
 
   function putBlob(id: string, variant: MediaVariant, size: number, sha256: string) {
@@ -220,7 +237,32 @@ export function openStore(
     };
   }
 
-  return { pull, push, reset, blob, putBlob, mediaMime, mcpData, close: () => db.close() };
+  function botData(): BotDataSnapshot {
+    const profiles = (q.singleton.get("profiles") as Row | undefined)?.payload;
+    return {
+      profiles: profiles ? JSON.parse(profiles as string) : [],
+      entries: (q.entries.all() as Row[])
+        .map((row) => JSON.parse(row.payload as string) as BotDataSnapshot["entries"][number])
+        .filter((entry) => !entry.demo),
+      vaccinations: (q.vaccinations.all() as Row[]).map(
+        (row) => JSON.parse(row.payload as string) as BotDataSnapshot["vaccinations"][number],
+      ),
+    };
+  }
+
+  return {
+    db,
+    pull,
+    push,
+    reset,
+    blob,
+    isMediaDeleted,
+    putBlob,
+    mediaMime,
+    mcpData,
+    botData,
+    close: () => db.close(),
+  };
 }
 
 /** 照片原片的 Content-Type 白名单：只放行 image/*。 */
@@ -294,6 +336,7 @@ export function createHandler({
   allowHttp = false,
   mediaDir = process.env.BABYTIME_MEDIA_DIR ?? DEFAULT_MEDIA_DIR,
   clock = Date.now,
+  botStore,
 }: {
   store: Store;
   key: string;
@@ -302,6 +345,7 @@ export function createHandler({
   allowHttp?: boolean;
   mediaDir?: string;
   clock?: () => number;
+  botStore?: BotStore;
 }) {
   if (!key || key.length < 32) throw new Error("BABYTIME_SYNC_KEY 至少 32 个字符。");
   // 两者相同的话，交给外部助手的「只读」令牌就能写记录、取原片。
@@ -414,7 +458,7 @@ export function createHandler({
   ) {
     const row = store.blob(id, variant);
     const target = filePath(id, variant);
-    if (!row || !existsSync(target)) return send(res, 404, { error: "素材不存在。" });
+    if (!row || store.isMediaDeleted(id) || !existsSync(target)) return send(res, 404, { error: "素材不存在。" });
     const etag = `"${row.sha256}"`;
     const headers: Record<string, string> = {
       "content-type":
@@ -479,7 +523,8 @@ export function createHandler({
       windowCount = 0;
     }
     if (++windowCount > MCP_MAX_PER_MINUTE) {
-      res.setHeader("retry-after", "60");
+      const retrySeconds = Math.max(1, Math.ceil((windowStart + 60_000 - now) / 1000));
+      res.setHeader("retry-after", String(retrySeconds));
       return send(res, 429, { error: "请求太频繁，请稍后再试。" });
     }
     const parsed = await readJsonBody(req, MAX_BODY);
@@ -497,6 +542,17 @@ export function createHandler({
     return send(res, reply.status, reply.body);
   }
 
+  const activeBotStore = botStore ?? openBotStore(store.db, clock);
+  const pushBotRecords: BotPushFn = (records) => store.push({ deviceId: "babytime-bot", records });
+  const botRouter = createBotRouter({
+    botStore: activeBotStore,
+    loadData: store.botData,
+    pushRecords: pushBotRecords,
+    clock,
+    readJsonBody: (req) => readJsonBody(req, MAX_BODY),
+    send,
+  });
+
   return async (req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const path = url.pathname;
@@ -511,6 +567,8 @@ export function createHandler({
         return send(res, 401, { error: "家庭密钥不正确。" });
       if (path.startsWith("/sync/media/"))
         return await mediaRoute(req, res, path, url.searchParams);
+      if (path.startsWith("/sync/bot/"))
+        return await botRouter.handle(req, res, path, url.searchParams);
       if (req.method !== "POST") return send(res, 405, { error: "不支持的请求方法。" });
       const parsed = await readJsonBody(req, MAX_BODY);
       if (parsed.status) return send(res, parsed.status, { error: parsed.error });
@@ -526,10 +584,16 @@ export function createHandler({
       if (path === "/sync/reset") {
         if (body.confirm !== "清空同步数据") return send(res, 400, { error: "缺少确认口令。" });
         deleteMediaFiles(store.reset());
+        activeBotStore.reset();
+        botRouter.clearPendingTurns();
         return send(res, 200, { ok: true });
       }
       return send(res, 404, { error: "没有这个接口。" });
     } catch (error) {
+      if (error instanceof BotWriteConflict) return send(res, 409, { error: error.message });
+      if (path === "/sync/bot/chat" && error instanceof Error && error.name === "TimeoutError") {
+        return send(res, 504, { error: "助手响应超时。这轮尚未保存，请重试。" });
+      }
       console.error(error instanceof Error ? error.message : error);
       return send(res, 500, { error: "同步服务内部错误。" });
     }
@@ -552,12 +616,20 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         }
     },
   );
+  const botStore = openBotStore(store.db);
+  setInterval(() => {
+    void runProactiveTick({ botStore, loadData: store.botData }, new Date()).catch(
+      (error) => console.error(error instanceof Error ? error.message : error),
+    );
+  }, 5 * 60_000).unref();
+
   const handler = createHandler({
     store,
     key: process.env.BABYTIME_SYNC_KEY ?? "",
     mcpToken: process.env.BABYTIME_MCP_TOKEN ?? "",
     allowHttp: process.env.BABYTIME_SYNC_ALLOW_HTTP === "1",
     mediaDir,
+    botStore,
   });
   const port = Number(process.env.BABYTIME_SYNC_PORT ?? 8787);
   createServer(handler).listen(port, "127.0.0.1", () =>
