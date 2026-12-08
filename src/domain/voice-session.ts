@@ -5,15 +5,15 @@ export type VoiceSessionPhase =
   | "stopping"
   | "parsing_ai";
 
-export interface VoiceSessionState {
-  phase: VoiceSessionPhase;
-  hasStoppedOnce: boolean;
-}
+export type VoiceSessionState = { hasStoppedOnce: boolean } & (
+  | { phase: Exclude<VoiceSessionPhase, "stopping"> }
+  | { phase: "stopping"; saveOnStop: boolean }
+);
 
 export type VoiceSessionEvent =
   | { type: "REQUEST_MIC" }
   | { type: "SPEECH_LISTENING" }
-  | { type: "REQUEST_STOP" }
+  | { type: "REQUEST_STOP"; saveOnStop: boolean }
   | { type: "SPEECH_STOPPED" }
   | { type: "ABORT_MIC" }
   | { type: "PAGE_HIDDEN" }
@@ -37,7 +37,7 @@ export function transitionVoiceSession(
       return { phase: "listening", hasStoppedOnce: state.hasStoppedOnce };
     case "REQUEST_STOP":
       if (state.phase !== "listening") return state;
-      return { phase: "stopping", hasStoppedOnce: state.hasStoppedOnce };
+      return { phase: "stopping", hasStoppedOnce: state.hasStoppedOnce, saveOnStop: event.saveOnStop };
     case "SPEECH_STOPPED":
       if (
         state.phase !== "requesting_mic" &&

@@ -15,7 +15,8 @@ export type AssistantActivity =
   | { kind: "idle" }
   | { kind: "sending_chat" }
   | { kind: "resolving_action"; actionId: string; op: "confirm" | "cancel" | "undo" }
-  | { kind: "revoking_memory"; memoryId: string };
+  | { kind: "revoking_memory"; memoryId: string }
+  | { kind: "managing_messages"; operation: "archive" | "restore" | "delete" };
 
 export function initialAssistantChannel(syncEnabled: boolean): AssistantChannelState {
   return syncEnabled ? { mode: "probing_cloud" } : { mode: "local" };

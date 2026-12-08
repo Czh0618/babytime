@@ -9,8 +9,9 @@ import {
   runProactiveTick,
 } from "./proactive.ts";
 import { botRequestHash, handleBotChat, readBotTurn, resolveBotProfile } from "./runtime.ts";
-import type { BotStore } from "./store.ts";
-import type { BotDataSnapshot, BotModelResponse, BotTurnResult, ProactiveRuleKind } from "./types.ts";
+import { BotMessageManagementError, type BotStore } from "./store.ts";
+import { MAX_MESSAGE_BATCH, type MessageCategory, type MessageOperation, type MessageView } from "../../src/domain/message-management.ts";
+import { BOT_CHAT_MAX_LENGTH, type BotDataSnapshot, type BotModelResponse, type BotTurnResult, type ProactiveRuleKind } from "./types.ts";
 
 type Row = Record<string, unknown>;
 
@@ -56,6 +57,7 @@ function safeDecodeParam(raw: string): string | null {
 export function createBotRouter(deps: BotRouterDeps) {
   const { botStore, loadData, pushRecords, clock, readJsonBody, send } = deps;
   const pendingTurns = new Map<string, {
+    babyId: string;
     requestHash: string;
     result: Promise<BotTurnResult>;
     exchange?: ReturnType<typeof createBotModelExchange>;
@@ -66,12 +68,24 @@ export function createBotRouter(deps: BotRouterDeps) {
     pendingTurns.clear();
   }
 
+  function sendMessageResult(res: ServerResponse, work: () => unknown) {
+    try {
+      return send(res, 200, work());
+    } catch (error) {
+      if (error instanceof BotMessageManagementError) return send(res, error.status, { error: error.message });
+      throw error;
+    }
+  }
+
   async function handleChat(req: IncomingMessage, res: ServerResponse, now: Date) {
     const parsed = await readJsonBody(req);
     if (parsed.status) return send(res, parsed.status, { error: parsed.error });
     const body = parsed.body!;
     const text = typeof body.text === "string" ? body.text.trim() : "";
     if (!text) return send(res, 400, { error: "请输入消息内容。" });
+    if (text.length > BOT_CHAT_MAX_LENGTH) {
+      return send(res, 400, { error: `一条消息最多 ${BOT_CHAT_MAX_LENGTH} 字符，请分开发送。` });
+    }
     const requestId = body.requestId;
     if (requestId !== undefined && (typeof requestId !== "string" || !/^[\w-]{1,128}$/.test(requestId))) {
       return send(res, 400, { error: "请求标识格式不正确。" });
@@ -109,7 +123,7 @@ export function createBotRouter(deps: BotRouterDeps) {
       const result = handleBotChat({ babyId: rawBabyId, text, requestId, now }, {
         botStore, loadData, pushRecords, chat: exchange?.chat, signal: exchange?.signal,
       });
-      turn = { requestHash, result, exchange };
+      turn = { babyId, requestHash, result, exchange };
       if (requestId) {
         pendingTurns.set(requestId, turn);
         const cleanup = () => {
@@ -146,18 +160,40 @@ export function createBotRouter(deps: BotRouterDeps) {
     }
     if (path === "/sync/bot/feed" && req.method === "GET") {
       const babyId = params.get("babyId") || loadData().profiles[0]?.id || "default";
-      const limit = Number(params.get("limit") ?? 60);
-      const messages = botStore.listMessages(babyId, Number.isFinite(limit) ? limit : 60);
-      const unread = botStore.unreadByBaby()[babyId] ?? 0;
-      return send(res, 200, { babyId, messages, unread });
+      return sendMessageResult(res, () => {
+        const page = botStore.listMessagePage(babyId, {
+          state: (params.get("state") ?? "active") as MessageView,
+          category: (params.get("category") ?? "all") as MessageCategory,
+          before: params.get("before") ?? undefined,
+          limit: Number(params.get("limit") ?? 60),
+        });
+        return { babyId, ...page, unread: botStore.unreadByBaby()[babyId] ?? 0 };
+      });
     }
     if (path === "/sync/bot/feed/read" && req.method === "POST") {
       const parsed = await readJsonBody(req);
       if (parsed.status) return send(res, parsed.status, { error: parsed.error });
       const babyId = typeof parsed.body?.babyId === "string" ? parsed.body.babyId : "";
       if (!babyId) return send(res, 400, { error: "缺少 babyId。" });
-      const readCount = botStore.markRead(babyId, clock());
-      return send(res, 200, { ok: true, readCount });
+      return sendMessageResult(res, () => ({
+        ok: true,
+        readCount: parsed.body!.ids === undefined
+          ? botStore.markRead(babyId, clock())
+          : botStore.markMessagesRead(babyId, parsed.body!.ids as string[]),
+      }));
+    }
+    if (path === "/sync/bot/messages/batch" && req.method === "POST") {
+      const parsed = await readJsonBody(req);
+      if (parsed.status) return send(res, parsed.status, { error: parsed.error });
+      const body = parsed.body!;
+      const babyId = typeof body.babyId === "string" ? body.babyId : "";
+      if (!babyId || !Array.isArray(body.ids) || !body.ids.length || body.ids.length > MAX_MESSAGE_BATCH || body.ids.some((id) => typeof id !== "string" || !id.trim()) || !["archive", "restore", "delete"].includes(body.operation as string)) {
+        return send(res, 400, { error: `请选择 1 至 ${MAX_MESSAGE_BATCH} 条消息和有效操作。` });
+      }
+      if ([...pendingTurns.values()].some((turn) => turn.babyId === babyId)) {
+        return send(res, 409, { error: "助手正在完成这位宝宝的对话，请稍后整理消息。" });
+      }
+      return sendMessageResult(res, () => botStore.manageMessages(babyId, body.ids as string[], body.operation as MessageOperation));
     }
     if (path === "/sync/bot/chat" && req.method === "POST") return handleChat(req, res, now);
     const actionMatch = /^\/sync\/bot\/actions\/([^/]+)\/(confirm|cancel|undo)$/.exec(path);

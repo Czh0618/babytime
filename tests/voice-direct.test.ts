@@ -26,3 +26,13 @@ test("指定原话与混合批次不部分直存", () => {
   assert.equal(canDirectSaveVoice([...feeding,...temperature],"local"), false);
   assert.equal(canDirectSaveVoice([],"local"), false);
 });
+
+test("语音快捷保存将解析为备注的内容留给家长核对", () => {
+  const feeding = parseVoiceTranscript("刚刚喂奶九十毫升", now);
+  const unrecognizedTemperature = parseVoiceTranscript("刚才测了耳温三十七点五度", now);
+  assert.equal(unrecognizedTemperature[0]?.kind, "note");
+  assert.equal(canDirectSaveVoice(feeding, "local", { allowNotes: false }), true);
+  assert.equal(canDirectSaveVoice(unrecognizedTemperature, "local"), true);
+  assert.equal(canDirectSaveVoice(unrecognizedTemperature, "local", { allowNotes: false }), false);
+  assert.equal(canDirectSaveVoice([...feeding, ...unrecognizedTemperature], "local", { allowNotes: false }), false);
+});

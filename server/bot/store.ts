@@ -1,13 +1,17 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { MAX_MESSAGE_BATCH, type MessageOperation } from "../../src/domain/message-management.ts";
 import type {
   BotAction,
   BotActionKind,
   BotActionStatus,
   BotCard,
+  BotFeedOptions,
+  BotFeedPage,
   BotMemory,
   BotMessage,
   BotMessageMeta,
+  BotMessageManagementResult,
   BotRole,
   BotRule,
   BotRuleConfig,
@@ -19,6 +23,15 @@ import type {
 } from "./types.ts";
 
 type Row = Record<string, unknown>;
+
+export class BotMessageManagementError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
 
 function parseJson<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== "string" || !raw) return fallback;
@@ -41,7 +54,9 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
       source text not null default 'chat',
       meta_json text,
       created_ms integer not null,
-      read_ms integer
+      read_ms integer,
+      archived_ms integer,
+      deleted_ms integer
     );
     create index if not exists bot_messages_baby_created on bot_messages (baby_id, created_ms);
 
@@ -95,6 +110,12 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
     );
   `);
 
+  const messageColumns = new Set((db.prepare("pragma table_info(bot_messages)").all() as Row[]).map((column) => column.name));
+  for (const column of ["archived_ms", "deleted_ms"]) {
+    if (!messageColumns.has(column)) db.exec(`alter table bot_messages add column ${column} integer`);
+  }
+  db.exec("create index if not exists bot_messages_visible_created on bot_messages (baby_id, deleted_ms, archived_ms, created_ms, id)");
+
   const q = {
     getMessage: db.prepare("select * from bot_messages where id = ?"),
     getTurn: db.prepare("select * from bot_turns where request_id = ?"),
@@ -105,13 +126,18 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
     updateMsgAction: db.prepare("update bot_messages set action_id = ? where id = ?"),
     updateMsgMeta: db.prepare("update bot_messages set meta_json = ?, cards_json = ? where id = ?"),
     updateMsgContent: db.prepare("update bot_messages set content = ?, cards_json = ? where id = ?"),
-    listMsgs: db.prepare(`select * from bot_messages where baby_id = ? order by created_ms desc limit ?`),
+    listMsgs: db.prepare(`select * from bot_messages where baby_id = ? and archived_ms is null and deleted_ms is null order by created_ms desc, id desc limit ?`),
     markRead: db.prepare(
-      "update bot_messages set read_ms = ? where baby_id = ? and read_ms is null and created_ms <= ?",
+      "update bot_messages set read_ms = ? where baby_id = ? and read_ms is null and created_ms <= ? and archived_ms is null and deleted_ms is null",
     ),
+    markMessageRead: db.prepare("update bot_messages set read_ms = ? where id = ? and baby_id = ? and read_ms is null and archived_ms is null and deleted_ms is null"),
     unreadCounts: db.prepare(
-      "select baby_id, count(*) as cnt from bot_messages where role = 'assistant' and read_ms is null group by baby_id",
+      "select baby_id, count(*) as cnt from bot_messages where role = 'assistant' and read_ms is null and archived_ms is null and deleted_ms is null group by baby_id",
     ),
+    pendingMessageAction: db.prepare("select 1 from bot_actions where message_id = ? and status = 'pending' limit 1"),
+    archiveMessage: db.prepare("update bot_messages set archived_ms = ?, read_ms = coalesce(read_ms, ?) where id = ? and archived_ms is null and deleted_ms is null"),
+    restoreMessage: db.prepare("update bot_messages set archived_ms = null where id = ? and deleted_ms is null"),
+    deleteMessage: db.prepare("update bot_messages set deleted_ms = ?, read_ms = coalesce(read_ms, ?), content = '', cards_json = '[]', meta_json = '{}', action_id = null where id = ? and deleted_ms is null"),
     insertAction: db.prepare(`insert into bot_actions
       (id, message_id, baby_id, status, action_kind, target_kind, target_id, before_json, after_json, before_summary, after_summary, summary, created_ms, resolved_ms)
       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
@@ -172,10 +198,13 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
   }
 
   function rowToMessage(row: Row): BotMessage {
-    const actionId = typeof row.action_id === "string" ? row.action_id : null;
+    const deleted = row.deleted_ms != null;
+    const actionId = !deleted && typeof row.action_id === "string" ? row.action_id : null;
     const actionRow = actionId ? (q.getAction.get(actionId) as Row | undefined) : undefined;
-    const rawMeta = parseJson<BotMessageMeta>(row.meta_json, {});
-    const meta: BotMessageMeta = rawMeta.savedMemories?.length
+    const parsedMeta = parseJson<unknown>(row.meta_json, {});
+    const rawMeta: BotMessageMeta = !deleted && parsedMeta !== null && typeof parsedMeta === "object" && !Array.isArray(parsedMeta)
+      ? parsedMeta as BotMessageMeta : {};
+    const meta: BotMessageMeta = Array.isArray(rawMeta.savedMemories) && rawMeta.savedMemories.length
       ? {
           ...rawMeta,
           savedMemories: rawMeta.savedMemories.filter((mem) => Boolean(q.getMemory.get(mem.id))),
@@ -185,14 +214,16 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
       id: String(row.id),
       babyId: String(row.baby_id),
       role: row.role as BotRole,
-      content: String(row.content),
-      cards: parseJson<BotCard[]>(row.cards_json, []),
+      content: deleted ? "" : String(row.content),
+      cards: deleted ? [] : parseJson<BotCard[]>(row.cards_json, []),
       actionId,
       ...(actionRow ? { action: rowToAction(actionRow) } : {}),
       source: (row.source as BotSource) || "chat",
       meta,
       createdMs: Number(row.created_ms),
       readMs: typeof row.read_ms === "number" ? row.read_ms : null,
+      archivedMs: typeof row.archived_ms === "number" ? row.archived_ms : null,
+      deletedMs: typeof row.deleted_ms === "number" ? row.deleted_ms : null,
     };
   }
 
@@ -257,6 +288,8 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
       meta: input.meta ?? {},
       createdMs: now,
       readMs,
+      archivedMs: null,
+      deletedMs: null,
     };
   }
 
@@ -278,6 +311,70 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
     return rows.reverse().map(rowToMessage);
   }
 
+  function listMessagePage(babyId: string, options: BotFeedOptions = {}): BotFeedPage {
+    const { state = "active", category = "all", limit = 60, before } = options;
+    if (!["active", "archived"].includes(state) || !["all", "chat", "reminders", "reports"].includes(category)) {
+      throw new BotMessageManagementError(400, "消息筛选参数不正确。");
+    }
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new BotMessageManagementError(400, "消息条数必须是正整数。");
+    let cursor: [number, string] | undefined;
+    if (before !== undefined) {
+      try {
+        if (!before || before.length > 1024 || !/^[A-Za-z0-9_-]+$/.test(before)) throw new Error();
+        const value: unknown = JSON.parse(Buffer.from(before, "base64url").toString());
+        if (!Array.isArray(value) || value.length !== 2 || !Number.isSafeInteger(value[0]) || value[0] < 0 || typeof value[1] !== "string" || !value[1]) throw new Error();
+        cursor = value as [number, string];
+      } catch {
+        throw new BotMessageManagementError(400, "消息分页位置无效，请重新加载。");
+      }
+    }
+    const safeMeta = "case when json_valid(meta_json) then meta_json else '{}' end";
+    const messageCategory = `case when json_type(${safeMeta}, '$.report') = 'object' or json_extract(${safeMeta}, '$.ruleKind') in ('daily_digest', 'weekly_digest', 'monthly_digest', 'handoff_summary') then 'reports' when source = 'proactive' then 'reminders' else 'chat' end`;
+    const safeLimit = Math.min(MAX_MESSAGE_BATCH, limit);
+    const statement = db.prepare(`select * from bot_messages where baby_id = ? and deleted_ms is null
+      and archived_ms is ${state === "archived" ? "not null" : "null"}
+      and (? = 'all' or ${messageCategory} = ?)
+      ${cursor ? "and (created_ms < ? or (created_ms = ? and id < ?))" : ""}
+      order by created_ms desc, id desc limit ?`);
+    const params = [babyId, category, category, ...(cursor ? [cursor[0], cursor[0], cursor[1]] : []), safeLimit + 1];
+    const rows = statement.all(...params) as Row[];
+    const hasMore = rows.length > safeLimit;
+    const page = rows.slice(0, safeLimit);
+    const oldest = page.at(-1);
+    return {
+      messages: page.reverse().map(rowToMessage),
+      hasMore,
+      nextCursor: hasMore && oldest ? Buffer.from(JSON.stringify([oldest.created_ms, oldest.id])).toString("base64url") : null,
+    };
+  }
+
+  function manageMessages(babyId: string, ids: string[], operation: MessageOperation): BotMessageManagementResult {
+    if (!babyId || !Array.isArray(ids) || !ids.length || ids.length > MAX_MESSAGE_BATCH || ids.some((id) => typeof id !== "string" || !id.trim()) || !["archive", "restore", "delete"].includes(operation)) {
+      throw new BotMessageManagementError(400, `请选择 1 至 ${MAX_MESSAGE_BATCH} 条消息和有效操作。`);
+    }
+    const selected = [...new Set(ids)];
+    return transaction(() => {
+      for (const id of selected) {
+        const message = getMessage(id);
+        if (!message || message.babyId !== babyId) throw new BotMessageManagementError(404, "找不到所选消息，请刷新后重试。");
+        if (message.deletedMs != null) {
+          if (operation === "delete") continue;
+          throw new BotMessageManagementError(409, "已删除的消息不能恢复或归档。");
+        }
+        if (operation !== "restore" && q.pendingMessageAction.get(id)) {
+          throw new BotMessageManagementError(409, "所选消息有待确认操作，请先确认或取消。");
+        }
+      }
+      const now = tick();
+      for (const id of selected) {
+        if (operation === "archive") q.archiveMessage.run(now, now, id);
+        else if (operation === "restore") q.restoreMessage.run(id);
+        else q.deleteMessage.run(now, now, id);
+      }
+      return { ok: true, ids: selected, operation, unread: unreadByBaby()[babyId] ?? 0 };
+    });
+  }
+
   function getMessage(id: string): BotMessage | undefined {
     const row = q.getMessage.get(id) as Row | undefined;
     return row ? rowToMessage(row) : undefined;
@@ -286,6 +383,13 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
   function markRead(babyId: string, beforeMs = clock()): number {
     const info = q.markRead.run(clock(), babyId, beforeMs);
     return Number(info.changes ?? 0);
+  }
+
+  function markMessagesRead(babyId: string, ids: string[]): number {
+    if (!Array.isArray(ids) || ids.length > MAX_MESSAGE_BATCH || ids.some((id) => typeof id !== "string" || !id.trim())) {
+      throw new BotMessageManagementError(400, "已读消息参数不正确。");
+    }
+    return transaction(() => [...new Set(ids)].reduce((count, id) => count + Number(q.markMessageRead.run(clock(), id, babyId).changes), 0));
   }
 
   function unreadByBaby(): Record<string, number> {
@@ -518,7 +622,10 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
     updateMessageContent,
     getMessage,
     listMessages,
+    listMessagePage,
+    manageMessages,
     markRead,
+    markMessagesRead,
     unreadByBaby,
     createAction,
     getAction,

@@ -128,8 +128,31 @@ test("stop 后在 end 前仍可接收最后一个最终结果", () => {
   assert.equal(observed.states.at(-1), "stopped");
 });
 
+test("同一批次包含已确认文字和未完成转写时，保留两种结果", () => {
+  const fake = new FakeRecognition();
+  const observed = callbacks();
+  const controller = createBrowserSpeech(
+    observed.handlers,
+    class {
+      constructor() {
+        return fake;
+      }
+    } as unknown as new () => SpeechRecognitionLike,
+  );
+  controller?.start();
+  controller?.stop();
+  fake.onresult?.({
+    resultIndex: 0,
+    results: [
+      { isFinal: true, 0: { transcript: "刚喂了奶" } },
+      { isFinal: false, 0: { transcript: "还换了" } },
+    ],
+  } as unknown as ResultEvent);
+  assert.deepEqual(observed.texts, ["final:刚喂了奶", "interim:还换了"]);
+});
+
 test("网络、权限和无声错误结束当前代次，不会自动重启", async () => {
-  for (const error of ["network", "not-allowed", "no-speech"] as const) {
+  for (const error of ["network", "not-allowed", "no-speech", "aborted"] as const) {
     const fake = new FakeRecognition();
     const observed = callbacks();
     const controller = createBrowserSpeech(

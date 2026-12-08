@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { openStore } from "../server/sync.ts";
 import { openBotStore } from "../server/bot/store.ts";
-import { isQuietHours, normalizeRuleConfig, runProactiveTick } from "../server/bot/proactive.ts";
+import { isQuietHours, normalizeRuleConfig, PROACTIVE_RULE_DEFINITIONS, runProactiveTick } from "../server/bot/proactive.ts";
+import type { GrowthEntry } from "../src/types.ts";
 
 test("夜间免打扰窗口判断支持跨午夜与同日区间", () => {
   assert.equal(isQuietHours(new Date(2026, 10, 29, 23, 0), "22:00", "07:00"), true);
@@ -10,6 +11,86 @@ test("夜间免打扰窗口判断支持跨午夜与同日区间", () => {
   assert.equal(isQuietHours(new Date(2026, 10, 29, 7, 0), "22:00", "07:00"), false);
   assert.equal(isQuietHours(new Date(2026, 10, 29, 21, 59), "22:00", "07:00"), false);
   assert.equal(isQuietHours(new Date(2026, 10, 29, 13, 30), "13:00", "14:00"), true);
+});
+
+function reportEntry(id: string, capturedAt: string, babyId?: string, amountMl = 90): GrowthEntry {
+  return { id, babyId, title: "喂养", note: "", capturedAt, tag: "喂奶", milestone: false, favorite: false, care: { kind: "feeding", amountMl, sourceText: "奶" } };
+}
+
+function reportSetup(entries: GrowthEntry[]) {
+  const store = openStore(":memory:");
+  const botStore = openBotStore(store.db);
+  store.push({
+    deviceId: "app-1",
+    records: entries.map((entry) => ({ kind: "entry", id: entry.id, payload: { ...entry } })),
+    singletons: { profiles: [{ id: "b1", name: "小满", birthDate: "2026-07-13" }, { id: "b2", name: "二宝", birthDate: "2026-10-01" }] },
+  });
+  for (const rule of PROACTIVE_RULE_DEFINITIONS) {
+    if (rule.ruleKind === "weekly_digest" || rule.ruleKind === "monthly_digest") continue;
+    for (const babyId of ["b1", "b2"]) botStore.upsertRule(babyId, rule.ruleKind, false, rule.defaultConfig);
+  }
+  return { store, botStore, loadData: store.botData };
+}
+
+test("周报默认开启，周一计划时刻生成上周快照，并发及重新打开数据库均不重发", async (t) => {
+  const deps = reportSetup([reportEntry("weekly", "2026-11-29T08:00", "b1")]);
+  t.after(() => deps.store.close());
+  const before = await runProactiveTick(deps, new Date(2026, 10, 30, 8, 59));
+  assert.equal(before.length, 0);
+  const now = new Date(2026, 10, 30, 9);
+  const results = await Promise.all([runProactiveTick(deps, now), runProactiveTick(deps, now)]);
+  const reports = results.flat();
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0]!.meta.ruleKind, "weekly_digest");
+  assert.deepEqual([reports[0]!.meta.report?.from, reports[0]!.meta.report?.to], ["2026-11-23", "2026-11-29"]);
+  assert.equal(reports[0]!.meta.report?.metrics[1]!.value, "90 ml");
+  const reopened = openBotStore(deps.store.db);
+  assert.equal((await runProactiveTick({ ...deps, botStore: reopened }, now)).length, 0);
+  assert.deepEqual(reopened.getMessage(reports[0]!.id)?.meta.report, reports[0]!.meta.report);
+});
+
+test("周报月报按周期计划时刻补发，月报只覆盖上一个自然月", async (t) => {
+  const deps = reportSetup([
+    reportEntry("november", "2026-11-29T08:00", "b1", 120),
+    reportEntry("october", "2026-10-30T08:00", "b1", 300),
+    reportEntry("december", "2026-12-01T08:00", "b1", 500),
+  ]);
+  t.after(() => deps.store.close());
+  assert.equal((await runProactiveTick(deps, new Date(2026, 11, 1, 6, 30))).length, 0);
+  const results = await runProactiveTick(deps, new Date(2026, 11, 2, 7, 30));
+  assert.equal(results.length, 2);
+  const monthly = results.find((message) => message.meta.ruleKind === "monthly_digest")!.meta.report!;
+  assert.deepEqual([monthly.from, monthly.to, monthly.totalDays], ["2026-11-01", "2026-11-30", 30]);
+  assert.equal(monthly.metrics[1]!.value, "120 ml");
+  assert.equal(results.find((message) => message.meta.ruleKind === "weekly_digest")!.meta.report?.metrics[1]!.value, "120 ml");
+  assert.equal((await runProactiveTick(deps, new Date(2026, 11, 3, 10))).length, 0);
+});
+
+test("周期报告按宝宝隔离，旧无归属记录只计入默认宝宝", async (t) => {
+  const deps = reportSetup([
+    reportEntry("first", "2026-11-29T08:00", "b1", 90),
+    reportEntry("legacy", "2026-11-29T09:00", undefined, 30),
+    reportEntry("second", "2026-11-29T10:00", "b2", 50),
+  ]);
+  t.after(() => deps.store.close());
+  const results = await runProactiveTick(deps, new Date(2026, 10, 30, 9));
+  assert.equal(results.length, 2);
+  assert.equal(results.find((message) => message.babyId === "b1")!.meta.report?.metrics[1]!.value, "120 ml");
+  assert.equal(results.find((message) => message.babyId === "b2")!.meta.report?.metrics[1]!.value, "50 ml");
+});
+
+test("无记录周期不自动发空报告，关闭规则不推送，提前手动生成后计划时刻不重发", async (t) => {
+  const deps = reportSetup([]);
+  t.after(() => deps.store.close());
+  assert.equal((await runProactiveTick(deps, new Date(2026, 10, 30, 9))).length, 0);
+  const record = reportEntry("added", "2026-11-29T08:00", "b1");
+  deps.store.push({ deviceId: "app-1", records: [{ kind: "entry", id: record.id, payload: { ...record } }] });
+  deps.botStore.upsertRule("b1", "weekly_digest", false, { hour: 9 });
+  assert.equal((await runProactiveTick(deps, new Date(2026, 10, 30, 9))).length, 0);
+  deps.botStore.upsertRule("b1", "weekly_digest", true, { hour: 9 });
+  const manual = await runProactiveTick(deps, new Date(2026, 10, 30, 8), { force: true });
+  assert.equal(manual.length, 1);
+  assert.equal((await runProactiveTick(deps, new Date(2026, 10, 30, 9))).length, 0);
 });
 
 test("主动管家触发日报、交接摘要、疫苗提醒、长睡眠防忘关与幂等去重", async () => {
@@ -65,6 +146,8 @@ test("主动管家触发日报、交接摘要、疫苗提醒、长睡眠防忘�
   assert.ok(digest);
   assert.match(digest.content, /120 ml/);
   assert.equal(digest.meta.usedAi, false);
+  assert.equal(digest.meta.report?.period, "day");
+  assert.equal(digest.meta.report?.from, "2026-11-29");
 
   const secondRun = await runProactiveTick({ botStore, loadData: store.botData }, eveningNow);
   assert.equal(secondRun.length, 0);

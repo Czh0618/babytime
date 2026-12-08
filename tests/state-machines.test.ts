@@ -61,6 +61,21 @@ test("VoiceSession 状态机：消除切后台死锁与 AI 解析期间重入录
   assert.equal(canStartVoiceRecording(state, true, false), true);
 });
 
+test("VoiceSession 只在显式保存的收尾阶段保留保存意图", () => {
+  const requesting = transitionVoiceSession(initialVoiceSessionState(), { type: "REQUEST_MIC" });
+  const listening = transitionVoiceSession(requesting, { type: "SPEECH_LISTENING" });
+  const stopping = transitionVoiceSession(listening, { type: "REQUEST_STOP", saveOnStop: true });
+  assert.deepEqual(stopping, { phase: "stopping", hasStoppedOnce: false, saveOnStop: true });
+  assert.equal(canParseVoiceTranscript(stopping, "刚喝了90ml奶", false), false);
+  assert.equal(transitionVoiceSession(stopping, { type: "REQUEST_STOP", saveOnStop: false }), stopping);
+
+  for (const type of ["SPEECH_STOPPED", "ABORT_MIC", "PAGE_HIDDEN"] as const) {
+    const idle = transitionVoiceSession(stopping, { type });
+    assert.equal(idle.phase, "idle");
+    assert.equal("saveOnStop" in idle, false);
+  }
+});
+
 test("BrowserSpeech 状态机：abort 只发一次 stopped，draining 期间重录自动清理前序会话", () => {
   const states: string[] = [];
   let abortCalls = 0;
@@ -123,6 +138,9 @@ test("AssistantChannel 状态机：开启同步时直接进入 probing，瞬断�
   assert.deepEqual(state, { mode: "cloud_ready", clientModelSupported: true });
   assert.equal(isCloudChannelVisible(state), true);
   assert.equal(isAssistantBusy(state, { kind: "idle" }), false);
+  for (const operation of ["archive", "restore", "delete"] as const) {
+    assert.equal(isAssistantBusy(state, { kind: "managing_messages", operation }), true);
+  }
 
   state = transitionAssistantChannel(state, { type: "PROBE_FAILED", reason: "网络中断" });
   assert.deepEqual(state, { mode: "cloud_degraded", clientModelSupported: true, reason: "网络中断" });
@@ -159,7 +177,7 @@ test("睡眠配对与亲喂换边精度：跨两天忘关的入睡不与新醒�
 });
 
 test("Bot 内核与 Action 状态机：多轮参数纠错不中毒、复合意图不丢分析、动作跃迁同步气泡正文、追问可见主动提醒", async (t) => {
-  const now = new Date(2026, 10, 29, 14, 30);
+  const now = new Date(2026, 10, 29, 9, 30);
   const store = openStore(":memory:", () => now.getTime());
   t.after(() => store.close());
   const botStore = openBotStore(store.db, () => now.getTime());

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { deleteBotMemoryApi, sendBotChat } from "../src/lib/bot-service.ts";
+import { deleteBotMemoryApi, fetchBotFeed, manageBotMessagesApi, markBotFeedRead, sendBotChat } from "../src/lib/bot-service.ts";
 
 function enableSync(t: TestContext, sessionStorage?: Pick<Storage, "getItem" | "setItem" | "removeItem">) {
   const settings = new Map([["babytime.sync", JSON.stringify({ enabled: true, key: "test-family-key" })]]);
@@ -190,4 +190,43 @@ test("服务端 4xx 拒绝时清理暂存标识，业务 404 透传服务端错�
   assert.notEqual(sent[1]?.requestId, sent[0]?.requestId);
 
   await assert.rejects(deleteBotMemoryApi("missing-id"), /找不到这条记忆/);
+});
+
+test("消息分类与归档分页参数完整传到服务端，兼容原有 limit 调用", async (t) => {
+  enableSync(t);
+  const queries: URL[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    queries.push(new URL(url, "https://babytime.test"));
+    return Response.json({ babyId: "b1", messages: [], unread: 0, hasMore: false, nextCursor: null });
+  });
+  const cursor = '[1000,"id /?&"]';
+  const response = await fetchBotFeed("b1", { state: "archived", category: "reports", limit: 30, before: cursor });
+  assert.deepEqual(Object.fromEntries(queries[0]!.searchParams), { babyId: "b1", limit: "30", state: "archived", category: "reports", before: cursor });
+  assert.equal(response.hasMore, false);
+  assert.equal(response.nextCursor, null);
+  await fetchBotFeed("b1", 10);
+  assert.deepEqual(Object.fromEntries(queries[1]!.searchParams), { babyId: "b1", limit: "10" });
+});
+
+test("整理消息只提交明确 ID 与操作，已读只提交实际展示的消息", async (t) => {
+  enableSync(t);
+  const requests: Array<{ url: string; method?: string; body: unknown }> = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    requests.push({ url, method: init.method, body: JSON.parse(String(init.body)) });
+    return Response.json({ ok: true, ids: ["m1", "m2"], operation: "archive", unread: 0 });
+  });
+  await manageBotMessagesApi("b1", ["m1", "m2"], "archive");
+  await markBotFeedRead("b1", ["m1"]);
+  assert.deepEqual(requests, [
+    { url: "/sync/bot/messages/batch", method: "POST", body: { babyId: "b1", ids: ["m1", "m2"], operation: "archive" } },
+    { url: "/sync/bot/feed/read", method: "POST", body: { babyId: "b1", ids: ["m1"] } },
+  ]);
+});
+
+test("整理中的待确认或断网错误向界面抛出，不返回伪成功", async (t) => {
+  enableSync(t);
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: "请先确认或取消待确认草稿。" }, { status: 409 }));
+  await assert.rejects(manageBotMessagesApi("b1", ["m1"], "delete"), (error: Error & { status?: number }) => error.status === 409 && /待确认/.test(error.message));
+  t.mock.method(globalThis, "fetch", async () => { throw new TypeError("网络断开"); });
+  await assert.rejects(manageBotMessagesApi("b1", ["m1"], "archive"), /连不上/);
 });

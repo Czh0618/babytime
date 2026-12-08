@@ -1,42 +1,56 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch, type Component } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from "vue";
 import {
   Baby,
   Bell,
   BookmarkCheck,
   Brain,
   ChartColumn,
+  FileChartColumn,
   HeartPulse,
   Mic,
   Milk,
   Moon,
+  MoreHorizontal,
   NotebookPen,
   Pill,
   RefreshCw,
   Ruler,
   SendHorizontal,
+  Share2,
   Syringe,
   Thermometer,
 } from "@lucide/vue";
-import type {
-  BotAction,
-  BotCard,
-  BotMemorySummary,
-  BotMessage,
+import {
+  BOT_CHAT_MAX_LENGTH,
+  type BotAction,
+  type BotCard,
+  type BotMemorySummary,
+  type BotMessage,
 } from "../../server/bot/types";
 import type { GrowthEntry } from "../types";
 import type { VoiceDraft } from "../domain/care-types";
+import type { CareReport } from "../domain/care-report";
+import {
+  MAX_MESSAGE_BATCH,
+  filterManagedMessages,
+  type MessageCategory,
+  type MessageOperation,
+  type MessageView,
+} from "../domain/message-management";
 import { classifyHomeInput, type AgentCard } from "../domain/agent";
 import { canDirectSaveVoice } from "../domain/voice-direct";
 import { describeCare } from "../domain/care-records";
-import { formatTime, localDate } from "../domain/date";
+import { formatTime, localDate, localDateTime } from "../domain/date";
 import { createId } from "../domain/id";
 import { aiAvailable, aiErrorMessage } from "../lib/ai-service";
 import type { EditProposal } from "../domain/agent-edit";
 import { askRecords } from "../lib/ask-records";
 import {
+  applyLocalMessageOperation,
   cancelProposalMessage,
   confirmProposalMessage,
+  groupFeedByDay,
   readAgentChat,
   resolveChoiceMessage,
   undoSavedMessage,
@@ -44,6 +58,7 @@ import {
   type AgentChatCard as Card,
   type AgentMessage as Message,
   type AgentMessageInput,
+  type FeedDay,
 } from "../lib/agent-chat";
 import {
   cancelBotActionApi,
@@ -52,6 +67,7 @@ import {
   fetchBotFeed,
   fetchBotStatus,
   markBotFeedRead,
+  manageBotMessagesApi,
   sendBotChat,
   undoBotActionApi,
 } from "../lib/bot-service";
@@ -66,6 +82,9 @@ import {
 } from "../domain/assistant-state";
 import BotMemoryDialog from "./BotMemoryDialog.vue";
 import BotRulesDialog from "./BotRulesDialog.vue";
+import ReportShareDialog from "./ReportShareDialog.vue";
+import MessageManagementBar from "./MessageManagementBar.vue";
+import MessageDeleteDialog from "./MessageDeleteDialog.vue";
 
 const props = defineProps<{
   profileId: string;
@@ -100,6 +119,7 @@ const ICONS: Record<AgentCard["kind"] | "health" | "memory", Component> = {
   memory: BookmarkCheck,
 };
 const MAX_TODAY_CARDS = 8;
+const COLLAPSE_TEXT_LENGTH = 150;
 
 const input = ref("");
 const channel = ref(initialAssistantChannel(Boolean(props.syncEnabled)));
@@ -108,7 +128,32 @@ const cloudError = ref("");
 const cloudMessages = ref<BotMessage[]>([]);
 const memoryDialogOpen = ref(false);
 const rulesDialogOpen = ref(false);
+const reportPickerOpen = ref(false);
+const reportRequest = ref("本周周报");
+const selectedReport = ref<CareReport>();
 const optimisticChatIds = new Set<string>();
+const expandedIds = ref(new Set<string>());
+const messageView = ref<MessageView>("active");
+const messageCategory = ref<MessageCategory>("all");
+const selecting = ref(false);
+const selectedIds = ref(new Set<string>());
+const deleteIds = ref<string[]>();
+const managementInfo = ref("");
+const loadingFeed = ref(false);
+const hasMore = ref(false);
+const nextCursor = ref<string | null>(null);
+let disposed = false;
+
+const isLongText = (message: FeedItem) => message.text.length > COLLAPSE_TEXT_LENGTH;
+const isCollapsed = (message: FeedItem) =>
+  isLongText(message) && !expandedIds.value.has(message.id);
+
+function toggleExpanded(id: string) {
+  const next = new Set(expandedIds.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  expandedIds.value = next;
+}
 
 function sendChannel(event: AssistantChannelEvent) {
   channel.value = transitionAssistantChannel(channel.value, event);
@@ -118,6 +163,10 @@ const cloudMode = computed(() => isCloudChannelVisible(channel.value));
 const probingCloud = computed(() => channel.value.mode === "probing_cloud");
 const busy = computed(() => isAssistantBusy(channel.value, activity.value));
 const sendingChat = computed(() => activity.value.kind === "sending_chat");
+const conversationView = computed(() => messageView.value === "active" && messageCategory.value === "all");
+const canManageMessages = computed(() => !cloudMode.value || channel.value.mode === "cloud_ready");
+const managementBusy = computed(() => busy.value || loadingFeed.value);
+const allowBusinessActions = computed(() => !selecting.value && messageView.value === "active");
 const usingClientModel = computed(
   () =>
     channel.value.mode === "cloud_ready" && channel.value.clientModelSupported && aiAvailable(),
@@ -169,6 +218,13 @@ interface FeedItem {
   proactive?: boolean;
   action?: BotAction;
   savedMemories?: BotMemorySummary[];
+  report?: CareReport;
+  at?: string;
+  dayKey?: string;
+  archivedMs?: number | null;
+  deletedMs?: number | null;
+  ruleKind?: string;
+  virtual?: boolean;
 }
 
 function toLocalFeedItem(msg: Message): FeedItem {
@@ -227,11 +283,47 @@ function toFeedNote(msg: BotMessage): string {
   return parts.join(" · ");
 }
 
-const feed = computed<FeedItem[]>(() => {
-  const todayItems: FeedItem[] = todayCards.value.length
+const messageItems = computed<FeedItem[]>(() => cloudMode.value
+  ? cloudMessages.value.map((msg) => ({
+      id: msg.id,
+      from: msg.role === "user" ? "parent" : "agent",
+      text: msg.content,
+      cards: msg.cards,
+      note: msg.role === "assistant" ? toFeedNote(msg) : undefined,
+      proactive: msg.source === "proactive",
+      action: msg.action,
+      savedMemories: msg.meta?.savedMemories,
+      report: msg.meta?.report,
+      ruleKind: msg.meta?.ruleKind,
+      archivedMs: msg.archivedMs,
+      deletedMs: msg.deletedMs,
+      at: localDateTime(new Date(msg.createdMs)),
+      dayKey: localDate(new Date(msg.createdMs)),
+    }))
+  : messages.value.map((msg) => ({
+      ...toLocalFeedItem(msg),
+      archivedMs: msg.archivedMs,
+      at: msg.at,
+      dayKey: msg.at?.slice(0, 10),
+    })));
+
+const visibleMessages = computed(() => filterManagedMessages(messageItems.value, messageView.value, messageCategory.value));
+
+function canSelectMessage(message: FeedItem) {
+  return !message.virtual && !optimisticChatIds.has(message.id) && !message.proposal && message.action?.status !== "pending";
+}
+
+const selectableMessages = computed(() => visibleMessages.value.filter(canSelectMessage));
+const deletionHasUndo = computed(() => visibleMessages.value.some((message) =>
+  deleteIds.value?.includes(message.id) && (message.action?.status === "applied" || message.id === lastSaved.value),
+));
+
+const feed = computed<FeedDay<FeedItem>[]>(() => {
+  const todayItems: FeedItem[] = conversationView.value && todayCards.value.length
     ? [
         {
           id: "today",
+          virtual: true,
           from: "agent",
           text: `今天已记 ${todayCards.value.length} 条`,
           cards: todayCards.value.slice(-MAX_TODAY_CARDS),
@@ -243,20 +335,10 @@ const feed = computed<FeedItem[]>(() => {
       ]
     : [];
 
-  if (cloudMode.value) {
-    const mapped: FeedItem[] = cloudMessages.value.map((msg) => ({
-      id: msg.id,
-      from: msg.role === "user" ? "parent" : "agent",
-      text: msg.content,
-      cards: msg.cards,
-      note: msg.role === "assistant" ? toFeedNote(msg) : undefined,
-      proactive: msg.source === "proactive",
-      action: msg.action,
-      savedMemories: msg.meta?.savedMemories,
-    }));
-    return [...todayItems, ...mapped];
-  }
-  return [...todayItems, ...messages.value.map(toLocalFeedItem)];
+  const groups = groupFeedByDay(visibleMessages.value);
+  return todayItems.length
+    ? [{ key: "overview", label: "", items: todayItems }, ...groups]
+    : groups;
 });
 
 const scrollToEnd = () =>
@@ -265,32 +347,49 @@ watch(sendingChat, scrollToEnd, { flush: "post" });
 
 let loadSeq = 0;
 
-async function loadCloudBot() {
+async function loadCloudBot(earlier = false) {
+  if (earlier && (managementBusy.value || !hasMore.value || !nextCursor.value)) return;
   const seq = ++loadSeq;
   if (!props.syncEnabled) {
     cloudError.value = "";
     sendChannel({ type: "SYNC_TOGGLED", enabled: false });
     return;
   }
-  sendChannel({ type: "PROBE_STARTED" });
+  loadingFeed.value = true;
+  if (!earlier) sendChannel({ type: "PROBE_STARTED" });
   const targetBabyId = props.profileId;
+  const targetView = messageView.value;
+  const targetCategory = messageCategory.value;
+  const isCurrent = () => !disposed && seq === loadSeq && targetBabyId === props.profileId &&
+    targetView === messageView.value && targetCategory === messageCategory.value && Boolean(props.syncEnabled);
   try {
     const status = await fetchBotStatus();
-    const res = await fetchBotFeed(targetBabyId);
-    if (seq !== loadSeq || targetBabyId !== props.profileId) return;
+    if (!isCurrent()) return;
+    const res = await fetchBotFeed(targetBabyId, {
+      state: targetView,
+      category: targetCategory,
+      ...(earlier && nextCursor.value ? { before: nextCursor.value } : {}),
+    });
+    if (!isCurrent()) return;
     sendChannel({ type: "PROBE_SUCCEEDED", clientModelSupported: status.clientModelSupported === true });
     const serverIds = new Set(res.messages.map((item) => item.id));
-    const inFlight = cloudMessages.value.filter(
+    const inFlight = targetView === "active" && targetCategory === "all" ? cloudMessages.value.filter(
       (item) => optimisticChatIds.has(item.id) && !serverIds.has(item.id),
-    );
-    cloudMessages.value = [...res.messages, ...inFlight].sort((a, b) => a.createdMs - b.createdMs);
+    ) : [];
+    const merged = new Map((earlier ? cloudMessages.value : []).map((message) => [message.id, message]));
+    for (const message of [...res.messages, ...inFlight]) merged.set(message.id, message);
+    cloudMessages.value = [...merged.values()].sort((a, b) => a.createdMs - b.createdMs || a.id.localeCompare(b.id));
+    hasMore.value = res.hasMore;
+    nextCursor.value = res.nextCursor;
     cloudError.value = "";
-    if (res.unread > 0) {
-      void markBotFeedRead(targetBabyId);
+    if (targetView === "active" && res.unread > 0) {
+      const visibleIds = new Set(visibleMessages.value.map((message) => message.id));
+      const ids = res.messages.filter((message) => visibleIds.has(message.id) && message.readMs === null).map((message) => message.id);
+      if (ids.length) void markBotFeedRead(targetBabyId, ids).catch(() => undefined);
     }
-    void scrollToEnd();
+    if (!earlier && !selecting.value) void scrollToEnd();
   } catch (err) {
-    if (seq !== loadSeq) return;
+    if (!isCurrent()) return;
     if (err instanceof SyncApiError && (err.status === 404 || err.status === 405)) {
       cloudError.value = "";
       sendChannel({ type: "PROBE_UNSUPPORTED" });
@@ -299,12 +398,29 @@ async function loadCloudBot() {
     const reason = err instanceof Error ? err.message : "暂时连不上同步服务。";
     cloudError.value = reason;
     sendChannel({ type: "PROBE_FAILED", reason });
+  } finally {
+    if (isCurrent()) loadingFeed.value = false;
   }
 }
 
-watch(() => [props.syncEnabled, props.profileId] as const, ([enabled]) => {
+watch([() => props.syncEnabled, () => props.profileId, messageView, messageCategory], ([enabled], previous) => {
+  ++loadSeq;
+  loadingFeed.value = false;
+  hasMore.value = false;
+  nextCursor.value = null;
+  selecting.value = false;
+  selectedIds.value = new Set();
+  deleteIds.value = undefined;
+  managementInfo.value = "";
+  reportPickerOpen.value = false;
+  if (previous && (previous[2] !== messageView.value || previous[3] !== messageCategory.value)) cloudMessages.value = [];
   sendChannel({ type: "SYNC_TOGGLED", enabled: Boolean(enabled) });
   void loadCloudBot();
+});
+
+watch(visibleMessages, () => {
+  const available = new Set(selectableMessages.value.map((message) => message.id));
+  selectedIds.value = new Set([...selectedIds.value].filter((id) => available.has(id)));
 });
 
 onMounted(() => {
@@ -312,15 +428,100 @@ onMounted(() => {
   else if (messages.value.length) scrollToEnd();
 });
 
-function clearChat() {
-  messages.value = [];
-  turns.length = 0;
-  lastSaved.value = undefined;
+onBeforeUnmount(() => {
+  disposed = true;
+  ++loadSeq;
+});
+
+function finishSelection() {
+  selecting.value = false;
+  selectedIds.value = new Set();
+}
+
+function startSelection() {
+  if (managementBusy.value || !canManageMessages.value) return;
+  selecting.value = true;
+  reportPickerOpen.value = false;
+  managementInfo.value = "";
+}
+
+function toggleSelection(message: FeedItem) {
+  if (managementBusy.value || !canManageMessages.value || !canSelectMessage(message)) return;
+  const next = new Set(selectedIds.value);
+  if (next.has(message.id)) next.delete(message.id);
+  else if (next.size < MAX_MESSAGE_BATCH) next.add(message.id);
+  else managementInfo.value = `每次最多选择 ${MAX_MESSAGE_BATCH} 条消息。`;
+  selectedIds.value = next;
+}
+
+function selectLoaded() {
+  if (managementBusy.value || !canManageMessages.value) return;
+  selectedIds.value = new Set(selectableMessages.value.slice(0, MAX_MESSAGE_BATCH).map((message) => message.id));
+  managementInfo.value = selectableMessages.value.length > MAX_MESSAGE_BATCH
+    ? `已选择已加载消息中的前 ${MAX_MESSAGE_BATCH} 条，请分批整理。`
+    : "只选择了当前已加载且可整理的消息。";
+}
+
+function requestMessageOperation(ids: string[], operation: MessageOperation) {
+  if (managementBusy.value || !canManageMessages.value || !ids.length) return;
+  if (operation === "delete") {
+    cloudError.value = "";
+    deleteIds.value = [...ids];
+  }
+  else void manageMessages(ids, operation);
+}
+
+async function manageMessages(ids: string[], operation: MessageOperation) {
+  if (managementBusy.value || !canManageMessages.value || !ids.length) return;
+  const available = new Set(selectableMessages.value.map((message) => message.id));
+  if (ids.length > MAX_MESSAGE_BATCH || ids.some((id) => !available.has(id))) {
+    cloudError.value = "所选消息已变化，请重新选择；待确认草稿需要先处理。";
+    return;
+  }
+  const targetBabyId = props.profileId;
+  const seq = ++loadSeq;
+  loadingFeed.value = false;
+  activity.value = { kind: "managing_messages", operation };
+  cloudError.value = "";
+  managementInfo.value = "";
+  try {
+    if (cloudMode.value) {
+      await manageBotMessagesApi(targetBabyId, ids, operation);
+      if (disposed || seq !== loadSeq || targetBabyId !== props.profileId) return;
+      const affected = new Set(ids);
+      cloudMessages.value = cloudMessages.value.filter((message) => !affected.has(message.id));
+      hasMore.value = false;
+      nextCursor.value = null;
+    } else {
+      const updated = applyLocalMessageOperation({ messages: messages.value, turns }, ids, operation);
+      if (!writeAgentChat(targetBabyId, updated)) throw new Error("本机消息整理未能保存，原消息仍然保留，请重试。");
+      turns.splice(0, turns.length, ...updated.turns);
+      messages.value = updated.messages;
+      if (operation === "delete" && lastSaved.value && ids.includes(lastSaved.value)) lastSaved.value = undefined;
+    }
+    deleteIds.value = undefined;
+    finishSelection();
+    const label = operation === "archive" ? "归档" : operation === "restore" ? "恢复" : "删除";
+    managementInfo.value = `已${label} ${ids.length} 条消息，照护记录和长期记忆未受影响。`;
+    if (cloudMode.value) await loadCloudBot();
+  } catch (error) {
+    if (!disposed && targetBabyId === props.profileId) {
+      cloudError.value = error instanceof Error ? error.message : "整理失败，消息仍然保留，请重试。";
+    }
+  } finally {
+    if (!disposed && targetBabyId === props.profileId) activity.value = { kind: "idle" };
+  }
+}
+
+function returnToConversation() {
+  messageView.value = "active";
+  messageCategory.value = "all";
+  finishSelection();
 }
 
 function push(message: AgentMessageInput) {
   const id = createId();
-  messages.value.push({ ...message, id } as Message);
+  messages.value.push({ ...message, id, at: localDateTime() } as Message);
   void scrollToEnd();
   return id;
 }
@@ -426,6 +627,9 @@ function cancelEdit(message: Pick<FeedItem, "id">) {
 }
 
 async function submitCloud(text: string) {
+  const targetBabyId = props.profileId;
+  ++loadSeq;
+  loadingFeed.value = false;
   activity.value = { kind: "sending_chat" };
   cloudError.value = "";
   const optimisticId = createId();
@@ -444,7 +648,8 @@ async function submitCloud(text: string) {
   });
   void scrollToEnd();
   try {
-    const res = await sendBotChat(props.profileId, text);
+    const res = await sendBotChat(targetBabyId, text);
+    if (disposed || targetBabyId !== props.profileId) return;
     optimisticChatIds.delete(optimisticId);
     if (channel.value.mode === "cloud_degraded") {
       sendChannel({ type: "PROBE_SUCCEEDED", clientModelSupported: channel.value.clientModelSupported });
@@ -464,6 +669,7 @@ async function submitCloud(text: string) {
     }
     void scrollToEnd();
   } catch (err) {
+    if (disposed || targetBabyId !== props.profileId) return;
     optimisticChatIds.delete(optimisticId);
     cloudMessages.value = cloudMessages.value.filter((m) => m.id !== optimisticId);
     const isOfflineFailure =
@@ -489,8 +695,18 @@ async function submitCloud(text: string) {
   }
 }
 
+async function requestReport() {
+  if (managementBusy.value || !cloudMode.value || selecting.value) return;
+  returnToConversation();
+  await nextTick();
+  reportPickerOpen.value = false;
+  await submitCloud(reportRequest.value);
+}
+
 async function handleCloudAction(action: BotAction, op: "confirm" | "cancel" | "undo") {
-  if (busy.value) return;
+  if (busy.value || !allowBusinessActions.value) return;
+  ++loadSeq;
+  loadingFeed.value = false;
   activity.value = { kind: "resolving_action", actionId: action.id, op };
   cloudError.value = "";
   try {
@@ -534,7 +750,9 @@ function removeMemoryFromMessages(memoryId: string) {
 }
 
 async function undoCloudMemory(memoryId: string) {
-  if (busy.value) return;
+  if (busy.value || !allowBusinessActions.value) return;
+  ++loadSeq;
+  loadingFeed.value = false;
   activity.value = { kind: "revoking_memory", memoryId };
   try {
     await deleteBotMemoryApi(memoryId);
@@ -551,12 +769,13 @@ async function undoCloudMemory(memoryId: string) {
 }
 
 function askAboutProactive(item: FeedItem) {
+  returnToConversation();
   input.value = `关于刚才的提醒「${item.text.slice(0, 30)}」，`;
 }
 
 async function submit() {
   const text = input.value.trim();
-  if (!text || busy.value) return;
+  if (!text || busy.value || selecting.value || !conversationView.value) return;
   input.value = "";
   if (cloudMode.value) {
     await submitCloud(text);
@@ -610,51 +829,121 @@ function choose(message: FeedItem, action: "record" | "ask") {
         }}
       </span>
       <div class="cloud-tools">
-        <button class="button button-ghost small" type="button" @click="memoryDialogOpen = true">
+        <button
+          class="button button-ghost small"
+          type="button"
+          :aria-expanded="reportPickerOpen"
+          :disabled="managementBusy || selecting"
+          @click="reportPickerOpen = !reportPickerOpen"
+        >
+          <FileChartColumn :size="15" />报告
+        </button>
+        <button class="button button-ghost small" type="button" :disabled="managementBusy || selecting" @click="memoryDialogOpen = true">
           <Brain :size="15" />记忆
         </button>
-        <button class="button button-ghost small" type="button" @click="rulesDialogOpen = true">
+        <button class="button button-ghost small" type="button" :disabled="managementBusy || selecting" @click="rulesDialogOpen = true">
           <Bell :size="15" />提醒
         </button>
-        <button class="icon-button" type="button" aria-label="刷新云端对话" :disabled="busy" @click="loadCloudBot">
+        <button class="icon-button" type="button" aria-label="刷新云端对话" :disabled="managementBusy || selecting" @click="loadCloudBot()">
           <RefreshCw :size="15" />
         </button>
       </div>
     </div>
+    <MessageManagementBar
+      v-if="!probingCloud"
+      :view="messageView"
+      :category="messageCategory"
+      :selecting="selecting"
+      :selected-count="selectedIds.size"
+      :selectable-count="selectableMessages.length"
+      :busy="managementBusy"
+      :can-manage="canManageMessages"
+      @view="messageView = $event"
+      @category="messageCategory = $event"
+      @start="startSelection"
+      @cancel="finishSelection"
+      @select-loaded="selectLoaded"
+      @clear="selectedIds = new Set()"
+      @operation="requestMessageOperation([...selectedIds], $event)"
+    />
+    <p v-if="cloudMode && !canManageMessages" class="message-management-note">当前离线，刷新连接后才能整理家庭共享消息。</p>
+    <form v-if="cloudMode && reportPickerOpen" class="report-picker" @submit.prevent="requestReport">
+      <label>
+        <span>选择报告周期</span>
+        <select v-model="reportRequest">
+          <option>今日日报</option>
+          <option>昨日日报</option>
+          <option>本周周报</option>
+          <option>上周周报</option>
+          <option>本月月报</option>
+          <option>上月月报</option>
+        </select>
+      </label>
+      <button class="button button-secondary" type="submit" :disabled="managementBusy || selecting">生成报告</button>
+      <small>按自然周、自然月汇总已同步的记录，当前周期统计至生成时刻。无需调用模型。</small>
+    </form>
     <p v-if="cloudError" class="form-error" role="alert">{{ cloudError }}</p>
+    <p v-if="managementInfo" class="message-management-note" role="status">{{ managementInfo }}</p>
+    <p v-if="loadingFeed" class="message-management-note" role="status">正在读取消息…</p>
     <div ref="log" class="agent-log" role="log" aria-live="polite">
       <p v-if="probingCloud" class="agent-empty">正在连接同步助手…</p>
-      <p v-else-if="!cloudMode && !messages.length" class="agent-empty">
+      <p v-else-if="!loadingFeed && !visibleMessages.length && !conversationView" class="agent-empty">
+        {{ messageView === "archived" ? "这个分类里还没有已归档消息。" : "这个分类里还没有消息。" }}
+      </p>
+      <p v-else-if="!cloudMode && !visibleMessages.length" class="agent-empty">
         说一句就记下，问一句就查记录。提问会把相关记录的时间和数量发给你配置的模型，不发备注、原话、姓名和照片；不给医疗建议。对话只留在这台设备上，可以随时清空。
       </p>
-      <p v-else-if="cloudMode && !cloudMessages.length" class="agent-empty">
-        这是与同步服务相连的家庭 Personal Agent：可以随时对话记录与修改、记住宝宝偏好与辅食反应，并定时发送日报和疫苗儿保提醒。不给医疗诊断与剂量建议。
+      <p v-else-if="cloudMode && !loadingFeed && !visibleMessages.length" class="agent-empty">
+        {{ usingClientModel
+          ? "可以聊日常照护、问通用问题，也可以查询和更新宝宝的记录。"
+          : "当前可记账、查常用记录和保存记忆。开启「我的 → AI 辅助整理」后即可自由提问。" }}
       </p>
-      <button
-        v-else-if="!cloudMode && !probingCloud"
-        class="button button-ghost small agent-clear"
-        type="button"
-        :disabled="busy"
-        @click="clearChat"
-      >
-        清空对话
+      <button v-if="cloudMode && hasMore" class="button button-secondary message-earlier" type="button" :disabled="managementBusy" @click="loadCloudBot(true)">
+        {{ loadingFeed ? "正在读取…" : "加载更早消息" }}
       </button>
+      <template v-for="group in feed" :key="group.key">
+      <p v-if="group.label" class="agent-day">{{ group.label }}</p>
       <div
-        v-for="message in feed"
+        v-for="message in group.items"
         :key="message.id"
         :data-message-kind="message.localKind ?? (message.proactive ? 'proactive' : message.from)"
         :class="['agent-bubble', message.from, { failed: message.failed, proactive: message.proactive }]"
       >
+        <label v-if="selecting && !message.virtual" class="message-select">
+          <input
+            type="checkbox"
+            :checked="selectedIds.has(message.id)"
+            :disabled="managementBusy || !canManageMessages || !canSelectMessage(message) || (!selectedIds.has(message.id) && selectedIds.size >= MAX_MESSAGE_BATCH)"
+            @change="toggleSelection(message)"
+          />
+          <span>选择这条消息</span>
+        </label>
+        <details v-else-if="!message.virtual && canSelectMessage(message)" class="message-menu">
+          <summary class="message-menu-trigger" aria-label="整理这条消息"><MoreHorizontal :size="18" />更多</summary>
+          <div class="message-menu-actions">
+            <button class="button button-ghost small" type="button" :disabled="managementBusy || !canManageMessages" @click="requestMessageOperation([message.id], messageView === 'active' ? 'archive' : 'restore')">{{ messageView === "active" ? "归档消息" : "恢复消息" }}</button>
+            <button class="button button-ghost small message-delete" type="button" :disabled="managementBusy || !canManageMessages" @click="requestMessageOperation([message.id], 'delete')">删除消息</button>
+          </div>
+        </details>
+        <small v-if="message.proposal || message.action?.status === 'pending'" class="message-management-note">先确认或取消这条草稿，之后才能整理。</small>
         <span v-if="message.proactive" class="proactive-tag">主动提醒</span>
-        <p>{{ message.text }}</p>
+        <p :class="{ 'long-clamped': isCollapsed(message) }">{{ message.text }}</p>
+        <button
+          v-if="isLongText(message)"
+          class="button button-ghost small agent-more"
+          type="button"
+          @click="toggleExpanded(message.id)"
+        >
+          {{ isCollapsed(message) ? "展开全文" : "收起" }}
+        </button>
         <ul v-if="message.cards?.length" class="agent-cards">
           <li v-for="(card, index) in message.cards" :key="index">
             <component
-              :is="entryOf(card) ? 'button' : 'div'"
+              :is="!selecting && entryOf(card) ? 'button' : 'div'"
               class="agent-card"
-              :type="entryOf(card) ? 'button' : undefined"
+              :type="!selecting && entryOf(card) ? 'button' : undefined"
               :data-care="card.kind"
-              @click="entryOf(card) && emit('open', entryOf(card)!)"
+              @click="!selecting && entryOf(card) && emit('open', entryOf(card)!)"
             >
               <component :is="ICONS[card.kind]" :size="18" aria-hidden="true" />
               <span v-if="card.kind === 'stat' && card.detail">
@@ -675,7 +964,7 @@ function choose(message: FeedItem, action: "record" | "ask") {
           <dt>改为</dt>
           <dd>{{ message.action.afterSummary }}</dd>
         </dl>
-        <div v-if="message.action?.status === 'pending'" class="agent-actions">
+        <div v-if="allowBusinessActions && message.action?.status === 'pending'" class="agent-actions">
           <button
             class="button button-primary small"
             type="button"
@@ -693,7 +982,7 @@ function choose(message: FeedItem, action: "record" | "ask") {
             取消
           </button>
         </div>
-        <div v-else-if="message.action?.status === 'applied'" class="agent-actions">
+        <div v-else-if="allowBusinessActions && message.action?.status === 'applied'" class="agent-actions">
           <button
             class="button button-secondary small"
             type="button"
@@ -703,7 +992,7 @@ function choose(message: FeedItem, action: "record" | "ask") {
             撤销
           </button>
         </div>
-        <div v-if="message.savedMemories?.length" class="agent-actions">
+        <div v-if="allowBusinessActions && message.savedMemories?.length" class="agent-actions">
           <button
             v-for="mem in message.savedMemories"
             :key="mem.id"
@@ -718,9 +1007,14 @@ function choose(message: FeedItem, action: "record" | "ask") {
             管理记忆
           </button>
         </div>
-        <div v-if="message.proactive" class="agent-actions">
+        <div v-if="!selecting && message.proactive" class="agent-actions">
           <button class="button button-secondary small" type="button" @click="askAboutProactive(message)">
             针对这条追问
+          </button>
+        </div>
+        <div v-if="!selecting && message.report" class="agent-actions">
+          <button class="button button-secondary small" type="button" @click="selectedReport = message.report">
+            <Share2 :size="15" />分享卡片
           </button>
         </div>
         <dl v-if="message.proposal" class="agent-diff">
@@ -729,30 +1023,35 @@ function choose(message: FeedItem, action: "record" | "ask") {
           <dt>改为</dt>
           <dd>{{ message.proposal.after }}</dd>
         </dl>
-        <div v-if="message.proposal" class="agent-actions">
+        <div v-if="allowBusinessActions && message.proposal" class="agent-actions">
           <button class="button button-primary small" type="button" :disabled="busy" @click="confirmEdit(message)">确认修改</button>
           <button class="button button-secondary small" type="button" :disabled="busy" @click="cancelEdit(message)">取消</button>
         </div>
-        <div v-if="message.choiceFor" class="agent-actions">
+        <div v-if="allowBusinessActions && message.choiceFor" class="agent-actions">
           <button class="button button-secondary small" type="button" @click="choose(message, 'record')">记下来</button>
           <button class="button button-secondary small" type="button" @click="choose(message, 'ask')">问一问</button>
         </div>
-        <div v-if="!cloudMode && recent && message.id === lastSaved" class="agent-actions">
+        <div v-if="allowBusinessActions && !cloudMode && recent && message.id === lastSaved" class="agent-actions">
           <button class="button button-secondary small" type="button" @click="undo(message)">撤销</button>
           <button class="button button-secondary small" type="button" @click="emit('edit', recent.id)">修改</button>
         </div>
-        <div v-if="message.toClassic" class="agent-actions">
+        <div v-if="!selecting && message.toClassic" class="agent-actions">
           <button class="button button-secondary small" type="button" @click="emit('classic')">切回经典模式</button>
         </div>
+        <div v-if="!message.virtual" class="agent-message-time">
+          <time v-if="message.at" :datetime="message.at">{{ message.at.replace("T", " ") }}</time>
+          <span v-else>时间未记录</span>
+        </div>
       </div>
+      </template>
       <p v-if="sendingChat" class="agent-bubble agent pending">正在思考与处理…</p>
     </div>
-    <form class="agent-input" @submit.prevent="submit()">
+    <form v-if="conversationView && !selecting" class="agent-input" @submit.prevent="submit()">
       <input
         v-model="input"
-        maxlength="400"
+        :maxlength="cloudMode ? BOT_CHAT_MAX_LENGTH : 400"
         enterkeyhint="send"
-        placeholder="说一句、问一句，或说「记住：…」"
+        :placeholder="usingClientModel ? '输入问题或记录' : '说一句、问一句，或说「记住：…」'"
         aria-label="记录或提问"
       />
       <button class="agent-icon" type="button" aria-label="语音记录" @click="emit('voice')">
@@ -762,6 +1061,10 @@ function choose(message: FeedItem, action: "record" | "ask") {
         <SendHorizontal :size="20" aria-hidden="true" />
       </button>
     </form>
+    <div v-else class="message-return">
+      <p>{{ selecting ? "整理期间暂停对话和记录操作。" : "当前正在查看筛选后的消息。" }}</p>
+      <button class="button button-secondary" type="button" :disabled="managementBusy" @click="returnToConversation">返回当前全部消息，继续对话</button>
+    </div>
     <BotMemoryDialog
       v-if="memoryDialogOpen"
       :baby-id="profileId"
@@ -773,6 +1076,17 @@ function choose(message: FeedItem, action: "record" | "ask") {
       :baby-id="profileId"
       @close="rulesDialogOpen = false"
       @updated="loadCloudBot()"
+    />
+    <ReportShareDialog v-if="selectedReport" :report="selectedReport" @close="selectedReport = undefined" />
+    <MessageDeleteDialog
+      v-if="deleteIds?.length"
+      :count="deleteIds.length"
+      :cloud="cloudMode"
+      :has-undo="deletionHasUndo"
+      :error="cloudError"
+      :busy="activity.kind === 'managing_messages'"
+      @close="deleteIds = undefined"
+      @confirm="manageMessages(deleteIds!, 'delete')"
     />
   </section>
 </template>
@@ -797,12 +1111,45 @@ function choose(message: FeedItem, action: "record" | "ask") {
 }
 .cloud-tools {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }
 .cloud-tools .button,
 .cloud-tools .icon-button {
   min-height: 44px;
+}
+.report-picker {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.report-picker label {
+  display: grid;
+  gap: 4px;
+  color: var(--muted);
+  font-size: var(--font-xs);
+}
+.report-picker select {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 16px;
+}
+.report-picker small {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  font-size: var(--font-xs);
+  line-height: 1.7;
 }
 .agent-log {
   display: flex;
@@ -820,9 +1167,50 @@ function choose(message: FeedItem, action: "record" | "ask") {
   font-size: 13px;
   line-height: 1.8;
 }
-.agent-clear {
+.agent-day {
   align-self: center;
+  margin: 2px 0 -2px;
+  color: var(--muted);
+  font-size: var(--font-xs);
 }
+.message-earlier { align-self: center; }
+.message-management-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.message-select {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  margin-bottom: 6px;
+  font-size: 13px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.message-select input { width: 20px; height: 20px; accent-color: var(--accent); }
+.message-menu { margin: -4px -5px 4px; }
+.message-menu-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: end;
+  gap: 6px;
+  min-height: 44px;
+  padding: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  list-style: none;
+}
+.message-menu-trigger::-webkit-details-marker { display: none; }
+.message-menu-trigger:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
+.message-menu-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.message-menu-actions .message-delete { color: var(--danger); }
+.message-return { display: grid; gap: 8px; justify-items: start; }
+.message-return p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.7; }
 .agent-bubble {
   max-width: 88%;
   margin: 0;
@@ -853,6 +1241,16 @@ function choose(message: FeedItem, action: "record" | "ask") {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.agent-bubble p.long-clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 6;
+  overflow: hidden;
+}
+.agent-more {
+  margin-top: 2px;
+  color: var(--accent);
+}
 .agent-bubble.parent {
   align-self: flex-end;
   background: var(--tint);
@@ -868,6 +1266,13 @@ function choose(message: FeedItem, action: "record" | "ask") {
   margin-top: 4px;
   color: var(--muted);
   font-size: var(--font-xs);
+}
+.agent-message-time {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: var(--font-xs);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
 }
 .agent-cards {
   display: grid;

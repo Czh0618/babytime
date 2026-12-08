@@ -1,16 +1,18 @@
 <script setup lang="ts">
 import { ref } from "vue";
-import { ImagePlus, NotebookPen, ShieldCheck, Upload } from "@lucide/vue";
+import { Camera, ImagePlus, NotebookPen, ShieldCheck, Upload } from "@lucide/vue";
 import ModalDialog from "./ModalDialog.vue";
 
 defineProps<{ busy: boolean; progress: string; errors: string[]; warnings?: string[] }>();
 const emit = defineEmits<{ close: []; import: [files: File[]]; manual: [] }>();
 const input = ref<HTMLInputElement>();
+const cameraInput = ref<HTMLInputElement>();
 const dragging = ref(false);
 function choose(event: Event) {
-  const files = Array.from((event.target as HTMLInputElement).files || []);
+  const picker = event.currentTarget as HTMLInputElement;
+  const files = Array.from(picker.files || []);
+  picker.value = "";
   if (files.length) emit("import", files);
-  if (input.value) input.value.value = "";
 }
 function drop(event: DragEvent) {
   dragging.value = false;
@@ -26,7 +28,6 @@ function drop(event: DragEvent) {
     :busy="busy"
     @close="emit('close')"
   >
-    <p class="modal-lead">从手机相册开始，留下想记住的平常日子。</p>
     <div
       :class="['upload-zone', { dragging }]"
       @dragover.prevent="!busy && (dragging = true)"
@@ -40,14 +41,24 @@ function drop(event: DragEvent) {
       <p class="muted">
         照片按拍摄日期直接收进记录，每条最多 9 张 · 视频各自成条<br />每次最多 60 个文件 · 单个不超过 100 MB · 短视频最长 2 分钟
       </p>
-      <button
-        class="button button-primary"
-        type="button"
+      <div class="import-actions">
+        <button class="button button-primary" type="button" :disabled="busy" @click="cameraInput?.click()">
+          <Camera :size="17" />拍照
+        </button>
+        <button class="button button-secondary" type="button" :disabled="busy" @click="input?.click()">
+          <Upload :size="17" />选择手机素材
+        </button>
+      </div>
+      <input
+        ref="cameraInput"
+        class="visually-hidden"
+        type="file"
+        accept="image/*"
+        capture="environment"
+        aria-label="拍摄照片"
         :disabled="busy"
-        @click="input?.click()"
-      >
-        <Upload :size="17" />{{ busy ? "正在保存素材…" : "选择手机素材" }}
-      </button>
+        @change="choose"
+      />
       <input
         ref="input"
         class="visually-hidden"
@@ -120,8 +131,11 @@ function drop(event: DragEvent) {
   font-size: 18px;
   font-weight: 500;
 }
-.upload-zone .button {
-  margin-top: 4px;
+.import-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
 }
 .import-privacy {
   display: flex;

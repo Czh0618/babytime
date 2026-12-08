@@ -9,6 +9,7 @@ import {
 import { answerLocally } from "../../src/domain/agent-local.ts";
 import { guardMedicalOutput, MEDICAL_REPLY } from "../../src/domain/ai.ts";
 import { describeCare } from "../../src/domain/care-records.ts";
+import { buildCareReport, careReportText, parseCareReportRequest } from "../../src/domain/care-report.ts";
 import { localDate } from "../../src/domain/date.ts";
 import { ageOn } from "../../src/domain/age.ts";
 import type { BabyProfile, GrowthEntry } from "../../src/types.ts";
@@ -44,11 +45,22 @@ const MAX_BOT_ROUNDS = 5;
 const MAX_HISTORY_MESSAGES = 20;
 const RECORD_WRITES = new Set(["create_care_record", "update_care_record", "delete_care_record"]);
 
-const MEDICAL_ADVICE_RE =
-  /(?:怎么办|吃多少|用多少|几毫升|几ml|正常吗|要不要紧|严重吗|需要去医院|要就医吗|去医院吗|是什么病|是不是.*(?:病|发炎|感染|感冒|肺炎|积食|过敏)|推荐.*药|该不该(?:吃|用|打)|能不能(?:吃|用)|可以吃吗|要吃药吗|发育落后|达标吗|偏高吗|偏低吗)/;
+const MEDICAL_DECISION_RE =
+  /是什么病|(?:是不是|会不会是)(?:得了|患了)?(?:生病|发炎|感染|感冒|流感|肺炎|积食|过敏)|(?:要不要|该不该|应不应该|是否需要|需不需要|能不能|可不可以)(?:去医院|就医|看医生|吃药|用药|打疫苗|接种)|(?:要|该|应该|需要|可以)(?:去医院|就医|看医生|吃药|用药|打疫苗|接种)吗|推荐.{0,8}(?:退烧药|药物|什么药)/;
+const SYMPTOM_RE = /发烧|发热|咳嗽|腹泻|拉肚子|呕吐|过敏|皮疹|体温(?:\s*\d|偏高|偏低|正常)/;
+const SYMPTOM_ASSESSMENT_RE = /怎么办|正常吗|要不要紧|严重吗|偏高吗|偏低吗/;
+const GROWTH_ASSESSMENT_RE = /(?:身高|体重|头围|发育).*(?:落后吗|达标吗|正常吗|偏高吗|偏低吗)/;
+const MEDICINE_RE = /(?:药物|用药|吃药|药水|药量)(?!记录)|(?:这|那)(?:个|种)药|药(?=[该要]?(?:吃|用|喂|服))|美林|泰诺林|布洛芬|对乙酰氨基酚|抗生素/;
+const MEDICATION_ADVICE_RE =
+  /(?:吃|用|喂|服)(?:多少|几毫升|几\s*ml|几片|几滴)|(?:怎么|如何|能不能|该不该)(?:吃|用|喂|服)|可以(?:吃|用)吗|剂量应该是/i;
 
 export function isMedicalAdviceQuestion(text: string): boolean {
-  return MEDICAL_ADVICE_RE.test(text.trim());
+  return text.split(/[。！？!?；;\r\n]+/).some((sentence) =>
+    MEDICAL_DECISION_RE.test(sentence) ||
+    GROWTH_ASSESSMENT_RE.test(sentence) ||
+    (SYMPTOM_RE.test(sentence) && SYMPTOM_ASSESSMENT_RE.test(sentence)) ||
+    (MEDICINE_RE.test(sentence) && MEDICATION_ADVICE_RE.test(sentence)),
+  );
 }
 
 export function resolveBotProfile(
@@ -84,16 +96,16 @@ function buildBotSystemPrompt(options: {
     .join("，");
 
   return [
-    "你是 BabyTime 的家庭专属照护助手（Personal Agent）。你可以查询和记录宝宝的照护数据、查看疫苗与儿保日程、查看生长百分位并维护长期记忆。",
+    "你是 BabyTime 的家庭助手。你可以回答日常照护和通用问题，也可以帮家长查询和记录宝宝的照护数据、查看疫苗与儿保日程、查看生长百分位并维护长期记忆。",
     `现在是 ${stamp}，星期${WEEKDAYS[now.getDay()]}。${babyLine ? babyLine + "。" : ""}`,
     memoryBlock ? `以下是已记住的家庭与宝宝长期习惯：\n${memoryBlock}` : "",
     "规则：",
-    "1. 所有具体时间、次数与数值必须来自工具结果，先查后答；查不到就直说「记录里还看不出来」。",
-    "2. 严禁医疗诊断、病因推测、病情轻重判断、用药剂量推荐或疫苗接种决策建议。遇到此类问题只回复「这类问题请咨询医生或接种门诊」。",
+    "1. 日常照护、知识解释、闲聊和写作等通用问题直接回答，以自然语言、示例和必要的数字说明，无须查询家庭档案。涉及本家庭的具体记录、日期、次数和数值时，先用工具查询、再根据结果回答。缺少数据时说明缺了什么，工具标明截断或范围缩小时要说明实际覆盖范围。",
+    "2. 可以解释一般健康知识和回顾真实健康记录。已有用药剂量用查询到的记录卡片呈现。严禁医疗诊断、病因推测、病情轻重判断、用药剂量推荐或疫苗接种决策建议；此类问题请引导咨询医生或接种门诊，同时可以回答其中独立的事实查询。",
     "3. 记账或修改前对照长期习惯：例如家长说「喝了一顿奶」且长期记忆里有常规奶量或品牌偏好时，可参考但如不确定应保留在备注或请确认。",
-    "4. 逐条提出本轮明确要求新增的记录。工具只准备写入；需要确认的记录与同批其他记录会一起交给家长确认。",
-    "5. 家长表达稳定的长期习惯、忌口/过敏或家庭分工时，主动调用 save_memory 记住。",
-    "6. 回答引用到具体记录时，先单独成行写 `[r1]`（不附带其他字）；引用统计合计时，写 `[stat] 名称 | 数值`。卡片最多 6 行，后面写 1-3 句完整文字。",
+    "4. 只有家长明确要求记录或陈述了实际发生、意在记录的照护事件时才提出新增。历史修改与删除须有明确意图。普通问题、假设和举例均不得触发写入。需要确认的记录与同批其他记录会一起交给家长确认。",
+    "5. 家长明确表达本家庭稳定的长期习惯、忌口/过敏或家庭分工时，主动调用 save_memory 记住。",
+    "6. 回答引用到具体记录时，先单独成行写 `[r1]`（不附带其他字）；引用记录的统计合计时，写 `[stat] 名称 | 数值`。卡片最多 6 行，随后用文字回答。",
   ]
     .filter(Boolean)
     .join("\n");
@@ -140,6 +152,9 @@ export function botRequestHash(babyId: string, text: string): string {
 export function readBotTurn(botStore: BotStore, requestId: string, requestHash: string): BotTurnResult | undefined {
   const turn = botStore.getTurn(requestId);
   if (turn && turn.hash !== requestHash) throw new BotWriteConflict("请求标识已用于另一条消息。");
+  if (turn && (turn.result.userMessage.deletedMs != null || turn.result.assistantMessage.deletedMs != null)) {
+    throw new BotWriteConflict("这轮对话已删除，请发起新消息。");
+  }
   return turn?.result;
 }
 
@@ -148,7 +163,7 @@ export async function handleBotChat(
   deps: BotWriteContext & { chat?: BotChatFn; signal?: AbortSignal },
 ): Promise<BotTurnResult> {
   const now = input.now ?? new Date();
-  const cleanText = input.text.trim().slice(0, 400).replace(/[\r\n]+/g, " ");
+  const cleanText = input.text.trim();
   const data = deps.loadData();
   const { babyId, profile, entries, includeUnscoped } = resolveBotProfile(data, input.babyId);
   const { botStore } = deps;
@@ -206,6 +221,16 @@ export async function handleBotChat(
     });
   }
 
+  const reportRequest = parseCareReportRequest(cleanText);
+  if (reportRequest) {
+    const report = buildCareReport(entries, { ...reportRequest, babyName: profile?.name, now });
+    return finish(() => ({
+      content: careReportText(report),
+      cards: report.metrics.map((metric) => ({ kind: "stat", title: metric.label, detail: metric.value })),
+      meta: { ...localMeta, report },
+    }));
+  }
+
   const localAnswer = answerLocally(cleanText, entries, now);
   if (localAnswer) {
     const cards = localAnswer.cards.map((card) =>
@@ -240,7 +265,7 @@ export async function handleBotChat(
       return finish((action) => ({ ...writeReply(action!, batch), meta: localMeta }));
     }
     return finish(() => ({
-      content: "当前用规则记账、保存记忆和回答固定问题。要自由查档或修改历史记录，请在「我的 → AI 辅助整理」配置并启用模型。",
+      content: "规则模式支持记账、保存记忆和常用记录查询。要自由提问或查改历史，请在「我的 → AI 辅助整理」配置并启用模型。",
       meta: localMeta,
     }));
   }

@@ -211,6 +211,7 @@ function resolveAction(
     return deps.botStore.transaction(() => {
       const action = deps.botStore.getAction(actionId);
       if (!action) return invalidAction(404, "找不到这个操作。");
+      if (deps.botStore.getMessage(action.messageId)?.deletedMs != null) return invalidAction(409, "这条消息已删除，不能再处理关联操作。");
       const transition = BOT_ACTION_TRANSITIONS[operation];
       if (!canTransitionBotAction(action.status, operation)) {
         return invalidAction(409, transition.invalidMessage);
@@ -294,6 +295,7 @@ export function cancelBotAction(
   return botStore.transaction(() => {
     const action = botStore.getAction(actionId);
     if (!action) return invalidAction(404, "找不到这个操作。");
+    if (botStore.getMessage(action.messageId)?.deletedMs != null) return invalidAction(409, "这条消息已删除，不能再处理关联操作。");
     const transition = BOT_ACTION_TRANSITIONS.cancel;
     if (!canTransitionBotAction(action.status, "cancel")) {
       return invalidAction(409, transition.invalidMessage);

@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHandler, openStore } from "../server/sync.ts";
-import type { BotChatResponse, BotTurnResult } from "../server/bot/types.ts";
+import type { BotChatResponse, BotMessage, BotRule, BotTurnResult } from "../server/bot/types.ts";
 
 const KEY = "k".repeat(40);
 const MCP_TOKEN = "m".repeat(40);
@@ -146,6 +146,78 @@ test("HTTP 同一请求并发或重启后重试只记一次，新请求允许再
   assert.notEqual(newTurn.assistantMessage.action?.id, firstTurn.assistantMessage.action?.id);
   const pull = await (await post("/sync/pull", { deviceId: "phone-1" })).json() as { records: unknown[] };
   assert.equal(pull.records.length, 2);
+});
+
+test("报告 HTTP 无需模型往返，快照经消息流与服务重启保留，周期提醒可配置", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "babytime-bot-report-"));
+  const dbPath = join(directory, "sync.db");
+  let active: Awaited<ReturnType<typeof startServer>> | undefined;
+  t.after(async () => {
+    await active?.close();
+    rmSync(directory, { recursive: true });
+  });
+  active = await startServer(dbPath);
+  const headers = { authorization: `Bearer ${KEY}`, "content-type": "application/json" };
+  const reportRequest = { babyId: "b1", text: "本月月报", requestId: "monthly-report", useClientModel: true };
+  const sendReport = () => fetch(active!.base + "/sync/bot/chat", { method: "POST", headers, body: JSON.stringify(reportRequest) });
+  const response = await sendReport();
+  assert.equal(response.status, 200);
+  const turn = await response.json() as BotTurnResult;
+  assert.ok(turn.assistantMessage.meta.report);
+  assert.equal(turn.assistantMessage.meta.report.period, "month");
+  assert.equal(turn.assistantMessage.meta.usedAi, false);
+  const feed = await (await fetch(active.base + "/sync/bot/feed?babyId=b1", { headers })).json() as { messages: BotMessage[] };
+  assert.deepEqual(feed.messages.find((message) => message.id === turn.assistantMessage.id)?.meta.report, turn.assistantMessage.meta.report);
+  const definitions = await (await fetch(active.base + "/sync/bot/rules?babyId=b1", { headers })).json() as { rules: BotRule[] };
+  assert.equal(definitions.rules.find((rule) => rule.ruleKind === "weekly_digest")?.enabled, true);
+  assert.equal(definitions.rules.find((rule) => rule.ruleKind === "monthly_digest")?.enabled, true);
+  const update = await fetch(active.base + "/sync/bot/rules", {
+    method: "PUT", headers,
+    body: JSON.stringify({ babyId: "b1", rules: [{ ruleKind: "weekly_digest", enabled: false, config: { hour: 10 } }] }),
+  });
+  assert.equal(update.status, 200);
+  const updated = await update.json() as { rules: BotRule[] };
+  assert.equal(updated.rules.find((rule) => rule.ruleKind === "weekly_digest")?.enabled, false);
+  assert.equal(updated.rules.find((rule) => rule.ruleKind === "weekly_digest")?.config.hour, 10);
+  await active.close();
+  active = undefined;
+  active = await startServer(dbPath);
+  assert.deepEqual(await (await sendReport()).json(), turn);
+  const savedFeed = await (await fetch(active.base + "/sync/bot/feed?babyId=b1", { headers })).json() as { messages: BotMessage[] };
+  assert.deepEqual(savedFeed.messages.find((message) => message.id === turn.assistantMessage.id)?.meta.report, turn.assistantMessage.meta.report);
+});
+
+test("Bot 把长问题完整交给模型，普通问答可直接返回，超过上限时拒收", async (t) => {
+  const { base, close } = await startServer();
+  t.after(close);
+  const post = (body: object) => fetch(`${base}/sync/bot/chat`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const ending = "\n请根据这些背景编一个有 3 只小兔子的睡前故事。";
+  const text = "背景".repeat(1_000).slice(0, 2_000 - ending.length) + ending;
+  const request = { babyId: "b1", text, requestId: "open-question", useClientModel: true };
+
+  const first = await post(request);
+  assert.equal(first.status, 200);
+  const step = await first.json() as BotChatResponse;
+  assert.ok("modelRequest" in step);
+  assert.deepEqual(step.modelRequest.messages.at(-1), { role: "user", content: text });
+  assert.match(step.modelRequest.messages[0]!.content, /通用问题[^。]*直接回答/);
+
+  const content = "3 只小兔子约好轮流讲故事。";
+  const completed = await post({ ...request, modelResponse: { id: step.modelRequest.id, reply: { content, toolCalls: [] } } });
+  assert.equal(completed.status, 200);
+  const turn = await completed.json() as BotTurnResult;
+  assert.equal(turn.userMessage.content, text);
+  assert.equal(turn.assistantMessage.content, content);
+  assert.equal(turn.assistantMessage.action, undefined);
+  assert.equal(turn.syncNow, null);
+
+  const oversized = await post({ text: text + "哈", requestId: "oversized" });
+  assert.equal(oversized.status, 400);
+  assert.match((await oversized.json() as { error: string }).error, /2000/);
 });
 
 test("浏览器模型多轮记账在结束后只提交一次，中途取消不留记录或对话", async (t) => {

@@ -1,6 +1,10 @@
 import type { ChatReply, ChatTool, ChatMessage } from "../../src/domain/agent.ts";
 import type { CareKind } from "../../src/domain/care-types.ts";
+import type { CareReport } from "../../src/domain/care-report.ts";
+import type { MessageCategory, MessageOperation, MessageView } from "../../src/domain/message-management.ts";
 import type { BabyProfile, GrowthEntry, VaccinationRecord } from "../../src/types.ts";
+
+export const BOT_CHAT_MAX_LENGTH = 2_000;
 
 export type BotRole = "user" | "assistant";
 export type BotSource = "chat" | "proactive" | "external";
@@ -10,6 +14,8 @@ export type MemoryScope = "baby" | "family";
 export type MemoryCategory = "preference" | "allergy_food" | "routine" | "family";
 export type ProactiveRuleKind =
   | "daily_digest"
+  | "weekly_digest"
+  | "monthly_digest"
   | "handoff_summary"
   | "health_reminder"
   | "ongoing_sleep_guard"
@@ -30,6 +36,7 @@ export interface BotMemorySummary {
 }
 
 export interface BotMessageMeta {
+  report?: CareReport;
   looked?: string[];
   local?: boolean;
   usedAi?: boolean;
@@ -67,6 +74,28 @@ export interface BotMessage {
   meta: BotMessageMeta;
   createdMs: number;
   readMs: number | null;
+  archivedMs?: number | null;
+  deletedMs?: number | null;
+}
+
+export interface BotFeedOptions {
+  state?: MessageView;
+  category?: MessageCategory;
+  before?: string;
+  limit?: number;
+}
+
+export interface BotFeedPage {
+  messages: BotMessage[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+export interface BotMessageManagementResult {
+  ok: true;
+  ids: string[];
+  operation: MessageOperation;
+  unread: number;
 }
 
 export interface BotMemory {

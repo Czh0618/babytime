@@ -125,8 +125,8 @@ export function createBrowserSpeech(
       if (result?.isFinal) finalText += text;
       else interimText += text;
     }
-    const text = finalText || interimText;
-    if (text) callbacks.onText(text, Boolean(finalText));
+    if (finalText) callbacks.onText(finalText, true);
+    if (interimText) callbacks.onText(interimText, false);
   };
 
   recognition.onerror = (event) => {
@@ -134,7 +134,7 @@ export function createBrowserSpeech(
     const error = (event.error ?? "unknown") as BrowserSpeechError;
     phase = "draining";
     stopTimer();
-    if (error !== "aborted") callbacks.onError(error);
+    callbacks.onError(error);
   };
 
   recognition.onend = () => {
@@ -184,6 +184,7 @@ export function createBrowserSpeech(
       try {
         recognition.stop();
       } catch {
+        callbacks.onError("unknown");
         emitStoppedOnce();
       }
     },

@@ -1,8 +1,11 @@
 import type {
   BotAction,
   BotChatResponse,
+  BotFeedOptions,
+  BotFeedPage,
   BotMemory,
   BotMessage,
+  BotMessageManagementResult,
   BotModelResponse,
   BotRule,
   BotRuleConfig,
@@ -12,6 +15,7 @@ import type {
   ProactiveRuleKind,
 } from "../../server/bot/types";
 import { createId } from "../domain/id.ts";
+import type { MessageOperation } from "../domain/message-management.ts";
 import { AIServiceError, aiChatMessages, readAIConfig } from "./ai-service.ts";
 import { SyncApiError, syncApiRequest } from "./sync-service.ts";
 
@@ -86,9 +90,8 @@ export interface BotStatusResponse {
   unreadByBaby: Record<string, number>;
 }
 
-export interface BotFeedResponse {
+export interface BotFeedResponse extends BotFeedPage {
   babyId: string;
-  messages: BotMessage[];
   unread: number;
 }
 
@@ -110,13 +113,25 @@ export function fetchBotStatus(): Promise<BotStatusResponse> {
   return syncApiRequest<BotStatusResponse>("GET", "/sync/bot/status");
 }
 
-export function fetchBotFeed(babyId: string, limit = 60): Promise<BotFeedResponse> {
-  const qs = new URLSearchParams({ babyId, limit: String(limit) });
+export function fetchBotFeed(babyId: string, options: number | BotFeedOptions = 60): Promise<BotFeedResponse> {
+  const query = typeof options === "number" ? { limit: options } : options;
+  const qs = new URLSearchParams({ babyId, limit: String(query.limit ?? 60) });
+  if (query.state) qs.set("state", query.state);
+  if (query.category) qs.set("category", query.category);
+  if (query.before) qs.set("before", query.before);
   return syncApiRequest<BotFeedResponse>("GET", `/sync/bot/feed?${qs.toString()}`);
 }
 
-export function markBotFeedRead(babyId: string): Promise<{ ok: boolean; readCount: number }> {
-  return syncApiRequest("POST", "/sync/bot/feed/read", { babyId });
+export function markBotFeedRead(babyId: string, ids?: string[]): Promise<{ ok: boolean; readCount: number }> {
+  return syncApiRequest("POST", "/sync/bot/feed/read", { babyId, ...(ids ? { ids } : {}) });
+}
+
+export function manageBotMessagesApi(
+  babyId: string,
+  ids: string[],
+  operation: MessageOperation,
+): Promise<BotMessageManagementResult> {
+  return syncApiRequest("POST", "/sync/bot/messages/batch", { babyId, ids, operation });
 }
 
 export async function sendBotChat(babyId: string, text: string): Promise<BotTurnResult> {

@@ -9,6 +9,56 @@ import type { ChatMessage, ChatReply, ChatTool } from "../src/domain/agent.ts";
 
 const NOW = new Date(2026, 10, 29, 14, 30);
 
+test("明确请求日报周报月报直接生成快照，启用模型时也不调用模型或写照护记录", async (t) => {
+  const { store, botStore, pushRecords } = setup();
+  t.after(() => store.close());
+  for (const [text, period, from, to] of [
+    ["今日日报", "day", "2026-11-29", "2026-11-29"],
+    ["昨天日报", "day", "2026-11-28", "2026-11-28"],
+    ["本周周报", "week", "2026-11-23", "2026-11-29"],
+    ["生成上周周报", "week", "2026-11-16", "2026-11-22"],
+    ["本月月报", "month", "2026-11-01", "2026-11-29"],
+    ["请给我上月月报", "month", "2026-10-01", "2026-10-31"],
+  ] as const) {
+    const response = await handleBotChat({ babyId: "b1", text, now: NOW }, {
+      botStore, loadData: store.botData, pushRecords,
+      chat: async () => { throw new Error("报告不应调用模型"); },
+    });
+    const { report } = response.assistantMessage.meta;
+    assert.ok(report);
+    assert.deepEqual([report.period, report.from, report.to], [period, from, to]);
+    assert.equal(report.babyName, "小满");
+    assert.equal(response.assistantMessage.meta.local, true);
+    assert.equal(response.assistantMessage.meta.usedAi, false);
+    if (text === "今日日报") assert.ok(report.highlights.includes("最高体温 38.2℃"));
+    assert.equal(response.assistantMessage.action, undefined);
+    assert.equal(response.syncNow, null);
+  }
+  assert.equal(store.botData().entries.length, 3);
+});
+
+test("报告只汇总当前宝宝，旧无归属记录仅属于默认宝宝，已生成快照不会随记录修改而变化", async (t) => {
+  const { store, botStore, pushRecords } = setup();
+  t.after(() => store.close());
+  const base = store.botData().entries[0]!;
+  store.push({
+    deviceId: "app-1",
+    records: [
+      { kind: "entry", id: "legacy", payload: { ...base, id: "legacy", babyId: undefined, care: { ...base.care!, amountMl: 30 } } },
+      { kind: "entry", id: "b2-feed", payload: { ...base, id: "b2-feed", babyId: "b2", care: { ...base.care!, amountMl: 50 } } },
+    ],
+    singletons: { profiles: [...store.botData().profiles.map((profile) => ({ ...profile })), { id: "b2", name: "二宝", birthDate: "2026-10-01" }] },
+  });
+  const response = await handleBotChat({ babyId: "b1", text: "本周周报", now: NOW }, { botStore, loadData: store.botData, pushRecords });
+  const b2 = await handleBotChat({ babyId: "b2", text: "本周周报", now: NOW }, { botStore, loadData: store.botData, pushRecords });
+  assert.equal(response.assistantMessage.meta.report!.metrics[1]!.value, "120 ml");
+  assert.equal(b2.assistantMessage.meta.report!.metrics[1]!.value, "50 ml");
+  const snapshot = structuredClone(response.assistantMessage.meta.report);
+  store.push({ deviceId: "app-1", records: [{ kind: "entry", id: base.id, payload: { ...base, care: { ...base.care!, amountMl: 200 } } }] });
+  const reopenedBot = openBotStore(store.db);
+  assert.deepEqual(reopenedBot.getMessage(response.assistantMessage.id)?.meta.report, snapshot);
+});
+
 function toolCall(name: string, args: Record<string, unknown>, id = name) {
   return { id, type: "function" as const, function: { name, arguments: JSON.stringify(args) } };
 }
@@ -78,10 +128,20 @@ test("医疗诊断与剂量推荐严格拦截，事实记录与历史查询放�
   assert.equal(isMedicalAdviceQuestion("发烧38.5怎么办，要吃多少美林"), true);
   assert.equal(isMedicalAdviceQuestion("宝宝是不是肺炎需要去医院吗"), true);
   assert.equal(isMedicalAdviceQuestion("身高发育落后吗"), true);
+  assert.equal(isMedicalAdviceQuestion("布洛芬应该用几毫升？"), true);
+  assert.equal(isMedicalAdviceQuestion("宝宝要不要打疫苗？"), true);
+  assert.equal(isMedicalAdviceQuestion("体温偏高吗？"), true);
 
   assert.equal(isMedicalAdviceQuestion("发烧38度5喂了美林2.5ml"), false);
   assert.equal(isMedicalAdviceQuestion("今天体温最高多少度"), false);
   assert.equal(isMedicalAdviceQuestion("上次喂奶几点"), false);
+  assert.equal(isMedicalAdviceQuestion("上次美林用了几毫升？"), false);
+  assert.equal(isMedicalAdviceQuestion("换尿布时宝宝总翻身怎么办？"), false);
+  assert.equal(isMedicalAdviceQuestion("奶瓶清洗完有水珠正常吗？"), false);
+  assert.equal(isMedicalAdviceQuestion("上次喂了几毫升？"), false);
+  assert.equal(isMedicalAdviceQuestion("找不到疫苗记录怎么办？"), false);
+  assert.equal(isMedicalAdviceQuestion("宝宝今天打疫苗吗？"), false);
+  assert.equal(isMedicalAdviceQuestion("药箱用多少升比较合适？"), false);
 });
 
 test("模型在提出记账后出错时，记录和对话均不留下半成品", async (t) => {

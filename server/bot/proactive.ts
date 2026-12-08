@@ -1,10 +1,9 @@
-import { summarizeTemperature } from "../../src/domain/care-records.ts";
+import { buildCareReport, careReportText, type CareReport } from "../../src/domain/care-report.ts";
 import { localDate } from "../../src/domain/date.ts";
 import { nextFeedingReference } from "../../src/domain/feeding.ts";
 import { buildHandoffSummary } from "../../src/domain/handoff.ts";
 import { healthCheckTasks } from "../../src/domain/health-checks.ts";
 import { deriveSleepSegments, formatMinutes, ongoingSleep } from "../../src/domain/sleep.ts";
-import { aggregateByDay } from "../../src/domain/stats.ts";
 import { addDays, defaultVaccinePlan, vaccineTasks } from "../../src/domain/vaccines.ts";
 import type { BabyProfile, GrowthEntry, VaccinationRecord } from "../../src/types.ts";
 import type { BotChannelAdapter, ProactiveNotice } from "./channel.ts";
@@ -36,6 +35,20 @@ export const PROACTIVE_RULE_DEFINITIONS: readonly ProactiveRuleDefinition[] = [
     description: "每晚固定时间汇总当天喂奶、睡眠、尿布与体温概况",
     defaultEnabled: true,
     defaultConfig: { hour: 21, minute: 0, quietStart: DEFAULT_QUIET_START, quietEnd: DEFAULT_QUIET_END },
+  },
+  {
+    ruleKind: "weekly_digest",
+    label: "每周照护周报",
+    description: "每周一汇总上一自然周的照护记录，可保存和分享卡片",
+    defaultEnabled: true,
+    defaultConfig: { hour: 9, minute: 0, quietStart: DEFAULT_QUIET_START, quietEnd: DEFAULT_QUIET_END },
+  },
+  {
+    ruleKind: "monthly_digest",
+    label: "每月照护月报",
+    description: "每月 1 日汇总上一自然月的照护记录，可保存和分享卡片",
+    defaultEnabled: true,
+    defaultConfig: { hour: 9, minute: 0, quietStart: DEFAULT_QUIET_START, quietEnd: DEFAULT_QUIET_END },
   },
   {
     ruleKind: "handoff_summary",
@@ -154,7 +167,7 @@ function evaluateRule(options: {
   vaccinations: VaccinationRecord[];
   now: Date;
   force?: boolean;
-}): { firedKey: string; text: string; cards: BotCard[] } | null {
+}): { firedKey: string; text: string; cards: BotCard[]; report?: CareReport } | null {
   const { rule, profile, entries, vaccinations, now, force } = options;
   const today = localDate(now);
   const name = profile.name || "宝宝";
@@ -166,24 +179,31 @@ function evaluateRule(options: {
     if (!force && !scheduledReached) {
       return null;
     }
-    const days = aggregateByDay(entries, 7, today);
-    const todayStats = days.at(-1);
-    if (!todayStats?.hasData) return null;
-    const sleep = formatMinutes(todayStats.sleepMinutes);
-    const temp = summarizeTemperature(entries, today);
-    const parts = [
-      `${name}今天（${today.slice(5)}）共喂奶 ${todayStats.feedingCount} 次` +
-        (todayStats.intakeMl ? `（摄入 ${todayStats.intakeMl} ml）` : ""),
-      `睡眠 ${sleep}`,
-      `换尿布 ${todayStats.diaperCount} 次`,
-    ];
-    if (temp) parts.push(`最高体温 ${temp.maxC}℃`);
-    const cards: BotCard[] = [
-      { kind: "stat", title: "今日喂奶", detail: `${todayStats.feedingCount} 次${todayStats.intakeMl ? ` · ${todayStats.intakeMl} ml` : ""}` },
-      { kind: "stat", title: "今日睡眠", detail: sleep },
-      { kind: "stat", title: "今日尿布", detail: `${todayStats.diaperCount} 次` },
-    ];
-    return { firedKey, text: `${parts.join("，")}。`, cards };
+    const report = buildCareReport(entries, { period: "day", babyName: name, now });
+    if (!report.recordedDays) return null;
+    return {
+      firedKey,
+      text: careReportText(report),
+      cards: report.metrics.map((metric) => ({ kind: "stat", title: metric.label, detail: metric.value })),
+      report,
+    };
+  }
+
+  if (rule.ruleKind === "weekly_digest" || rule.ruleKind === "monthly_digest") {
+    const period = rule.ruleKind === "weekly_digest" ? "week" : "month";
+    const report = buildCareReport(entries, { period, offset: -1, babyName: name, now });
+    const scheduled = new Date(`${report.to}T12:00`);
+    scheduled.setDate(scheduled.getDate() + 1);
+    scheduled.setHours(rule.config.hour ?? 9, rule.config.minute ?? 0, 0, 0);
+    if (!force && now.getTime() < scheduled.getTime()) return null;
+    const firedKey = `${rule.ruleKind}:${report.from}:${report.to}`;
+    if (rule.lastFiredKey === firedKey || !report.recordedDays) return null;
+    return {
+      firedKey,
+      text: careReportText(report),
+      cards: report.metrics.map((metric) => ({ kind: "stat", title: metric.label, detail: metric.value })),
+      report,
+    };
   }
 
   if (rule.ruleKind === "handoff_summary") {
@@ -350,7 +370,7 @@ async function executeProactiveTick(
           content: outcome.text,
           cards: outcome.cards,
           source: "proactive",
-          meta: { ruleKind: rule.ruleKind, local: true, usedAi: false },
+          meta: { ruleKind: rule.ruleKind, local: true, usedAi: false, ...(outcome.report ? { report: outcome.report } : {}) },
           read: false,
         });
         deps.botStore.markRuleFired(babyId, rule.ruleKind, outcome.firedKey, rule.config);

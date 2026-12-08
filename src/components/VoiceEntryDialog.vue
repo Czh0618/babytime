@@ -126,7 +126,7 @@ function beginTimer() {
   if (timer) clearInterval(timer);
   timer = setInterval(() => {
     elapsed.value += 1;
-    if (elapsed.value >= 60) stopListening();
+    if (elapsed.value >= 60) stopListening(false);
   }, 1000);
 }
 
@@ -164,16 +164,25 @@ function startListening() {
         if (!timer) beginTimer();
       }
       if (next === "stopped") {
+        const previous = session.value;
+        const unfinishedText = Boolean(interim.value.trim());
         clearStopGrace();
         sendSession({ type: "SPEECH_STOPPED" });
         stopTimer();
         interim.value = "";
+        if (previous.phase !== "stopping" || !previous.saveOnStop || document.hidden) return;
+        if (unfinishedText) {
+          feedback.value = "还有话没转写完。请核对已识别的文字后再整理。";
+        } else if (!transcript.value.trim()) {
+          feedback.value = "没有识别到文字，可以再说一次或直接输入。";
+        } else {
+          parseText({ allowNotes: false });
+        }
       }
     },
     onError: (error) => {
       feedback.value = errorMessage(error);
-      if (error !== "aborted") abortListening();
-      else sendSession({ type: "ABORT_MIC" });
+      abortListening();
     },
   });
   if (!speech) {
@@ -190,16 +199,17 @@ function startListening() {
   }
 }
 
-function stopListening() {
+function stopListening(saveOnStop: boolean) {
   if (!speech || phase.value !== "listening") return;
-  sendSession({ type: "REQUEST_STOP" });
-  feedback.value = "正在收尾最后一句…";
+  sendSession({ type: "REQUEST_STOP", saveOnStop });
   stopTimer();
-  speech.stop();
   clearStopGrace();
   stopGraceTimer = setTimeout(() => {
-    if (phase.value === "stopping") speech?.abort();
+    if (phase.value !== "stopping") return;
+    abortListening();
+    feedback.value = "语音收尾超时。请核对已识别的文字后再整理。";
   }, 1200);
+  speech.stop();
 }
 
 function abortListening() {
@@ -226,7 +236,7 @@ function stopWhenHidden() {
   feedback.value = "页面已隐藏，语音输入已停止；已识别文字仍保留。";
 }
 
-function parseText() {
+function parseText(options = { allowNotes: true }) {
   if (!canParse.value) return;
   textError.value = "";
   aiError.value = "";
@@ -234,7 +244,7 @@ function parseText() {
   const next = parseVoiceTranscript(transcript.value);
   drafts.value = next;
   parsedSource.value = transcript.value;
-  if (canDirectSaveVoice(next, "local")) emit("save", next, batchId, true);
+  if (canDirectSaveVoice(next, "local", options)) emit("save", next, batchId, true);
   if (!next.length)
     textError.value =
       "没有整理出明确事件，可以继续编辑原话，或保存为日常备注。";
@@ -453,10 +463,17 @@ onBeforeUnmount(() => {
         v-else-if="listening"
         class="voice-button is-listening"
         type="button"
-        :disabled="stopping"
-        @click="stopListening"
+        @click="stopListening(true)"
       >
-        <Square :size="17" fill="currentColor" />停止聆听
+        <Square :size="17" fill="currentColor" />说完并保存
+      </button>
+      <button
+        v-if="listening"
+        class="button button-secondary"
+        type="button"
+        @click="stopListening(false)"
+      >
+        停止聆听
       </button>
       <span v-if="listening" class="listening-state"
         ><i />正在聆听 {{ elapsed }} / 60 秒</span
@@ -503,7 +520,7 @@ onBeforeUnmount(() => {
         rows="4"
         maxlength="1000"
         placeholder="说完后，文字会出现在这里；也可以直接输入。"
-        :disabled="listening || busy"
+        :disabled="starting || listening || stopping || busy"
       />
     </label>
     <p v-if="interim" class="interim" aria-live="polite">
@@ -515,7 +532,7 @@ onBeforeUnmount(() => {
           class="button button-primary"
           type="button"
           :disabled="!canParse || busy"
-          @click="parseText"
+          @click="parseText()"
         >
           <WandSparkles :size="17" />本机整理
         </button>
@@ -531,7 +548,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <span
-        v-if="session.hasStoppedOnce && phase === 'idle' && transcript"
+        v-if="session.hasStoppedOnce && phase === 'idle' && transcript && !drafts.length && !feedback"
         class="muted"
         >已停止，可以确认文字再整理</span
       >
@@ -550,7 +567,7 @@ onBeforeUnmount(() => {
         class="button button-secondary"
         type="button"
         :disabled="!canParse || busy"
-        @click="parseText"
+        @click="parseText()"
       >
         改用本机整理
       </button>
