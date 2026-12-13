@@ -9,6 +9,70 @@ import type { ChatMessage, ChatReply, ChatTool } from "../src/domain/agent.ts";
 
 const NOW = new Date(2026, 10, 29, 14, 30);
 
+test("模糊时间逐项核对，刷新后时间提示保留，跨日补录整批生效", async (context) => {
+  const { store, botStore, pushRecords } = setup();
+  context.after(() => store.close());
+  const now = new Date("2026-12-12T16:30");
+  const deps = { botStore, loadData: store.botData, pushRecords, now };
+  const turn = await handleBotChat({ babyId: "b1", text: "昨晚喂奶90毫升，昨天换了尿布", now }, deps);
+  const action = turn.assistantMessage.action!;
+  assert.equal(action.status, "pending");
+  assert.doesNotMatch(action.summary, /12-12 16:30/);
+  const fields = openBotStore(store.db).getAction(action.id)!.timePrompts!;
+  assert.equal(fields.length, 2);
+  assert.match(fields[0]!.hint, /昨晚/);
+  const times = { [fields[0]!.id]: "2026-12-11T22:15" };
+  assert.equal(confirmBotAction(action.id, { ...deps, times }).ok, false);
+  assert.equal(store.botData().entries.length, 3);
+  times[fields[1]!.id] = "2026-12-11T23:05";
+  const result = confirmBotAction(action.id, { ...deps, times });
+  assert.ok(result.ok);
+  assert.equal(result.action.timePrompts, undefined);
+  assert.match(result.action.summary, /12-11 22:15/);
+  assert.deepEqual(store.botData().entries.filter(item => item.capturedAt.startsWith("2026-12-11"))
+    .map(item => item.capturedAt).sort(), ["2026-12-11T22:15", "2026-12-11T23:05"]);
+});
+
+test("模型误把普通问题变为记账调用时不入账，测量与日常混合时整批待核对", async (context) => {
+  const { store, botStore, pushRecords } = setup();
+  context.after(() => store.close());
+  const deps = { botStore, loadData: store.botData, pushRecords };
+  const chat: BotChatFn = async messages => messages.at(-1)?.role === "tool"
+    ? { content: "完成", toolCalls: [] }
+    : { content: "", toolCalls: [toolCall("create_care_record", { kind: "feeding", fields: { amountMl: 90 } })] };
+  const turn = await handleBotChat({ babyId: "b1", text: "宝宝一顿喝90毫升算多吗？", now: NOW }, { ...deps, chat });
+  assert.equal(turn.syncNow, null);
+  assert.equal(store.botData().entries.length, 3);
+  const batch = await handleBotChat({ babyId: "b1", text: "喂奶90毫升，头围40厘米", now: NOW }, deps);
+  assert.equal(batch.assistantMessage.action?.status, "pending");
+  assert.equal(store.botData().entries.length, 3);
+});
+
+test("剩余奶量不能按冲调量计入摄入，缺少原文依据的备注不能混入直存", async (context) => {
+  const { store, botStore, pushRecords } = setup();
+  context.after(() => store.close());
+  for (const text of ["宝宝不喝奶90毫升", "宝宝拒绝喝奶", "刚喂了120毫升奶还剩30毫升", "刚喝了90毫升奶，可能有点困", "刚喝了90毫升奶，天气晴朗"]) {
+    const turn = await handleBotChat({ babyId: "b1", text, now: NOW }, { botStore, loadData: store.botData, pushRecords });
+    assert.equal(turn.syncNow, null, text);
+  }
+  assert.equal(store.botData().entries.length, 3);
+});
+
+test("模型执行期间原宝宝被删除，不写入旧档案或留下对话", async (context) => {
+  const { store, botStore, pushRecords } = setup();
+  context.after(() => store.close());
+  await assert.rejects(handleBotChat({ babyId: "b1", text: "刚喝了90毫升奶", now: NOW }, {
+    botStore, loadData: store.botData, pushRecords,
+    chat: async messages => {
+      store.push({ deviceId: "phone", singletons: { profiles: [{ id: "b2", name: "二宝", birthDate: "" }] } });
+      return messages.at(-1)?.role === "tool" ? { content: "好了", toolCalls: [] } :
+        { content: "", toolCalls: [toolCall("create_care_record", { kind: "feeding", fields: { amountMl: 90 } })] };
+    },
+  }), /宝宝档案/);
+  assert.equal(store.botData().entries.length, 3);
+  assert.equal(botStore.listMessages("b1").length, 0);
+});
+
 test("明确请求日报周报月报直接生成快照，启用模型时也不调用模型或写照护记录", async (t) => {
   const { store, botStore, pushRecords } = setup();
   t.after(() => store.close());
@@ -544,7 +608,7 @@ test("模型可凭完整或前缀记忆 ID 删除记忆，且不存在的 babyId
   assert.equal(botStore.listMemories("b1").length, 0);
 
   let unknownBabyPrompt = "";
-  await handleBotChat(
+  await assert.rejects(handleBotChat(
     { babyId: "unknown-baby", text: "今天怎么样", now: NOW },
     {
       botStore,
@@ -555,8 +619,9 @@ test("模型可凭完整或前缀记忆 ID 删除记忆，且不存在的 babyId
         return { content: "记录里还看不出来。", toolCalls: [] };
       },
     },
-  );
-  assert.doesNotMatch(unknownBabyPrompt, /小满/);
+  ), /宝宝档案/);
+  assert.equal(unknownBabyPrompt, "");
+  assert.equal(botStore.listMessages("unknown-baby").length, 0);
 
   botStore.reset();
   assert.equal(botStore.listMessages("b1").length, 0);

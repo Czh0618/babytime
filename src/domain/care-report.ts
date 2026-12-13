@@ -68,6 +68,14 @@ export function buildCareReport(
 ): CareReport {
   const { period, offset = 0, babyName = "宝宝", now = new Date() } = options;
   const { from, to, totalDays } = reportRange(period, offset, now);
+  return buildReportRange(entries, { period, babyName, now, from, to, totalDays });
+}
+
+function buildReportRange(
+  entries: GrowthEntry[],
+  options: { period: CareReportPeriod; babyName: string; now: Date; from: string; to: string; totalDays: number },
+): CareReport {
+  const { period, babyName, now, from, to, totalDays } = options;
   const visible = entries.filter((entry) => {
     const capturedMs = Date.parse(entry.capturedAt);
     if (!Number.isFinite(capturedMs) || capturedMs > now.getTime()) return false;
@@ -117,6 +125,20 @@ export function buildCareReport(
     highlights,
     footnote: "仅汇总已记录数据，未记录不代表未发生；睡眠只统计已结束记录，不作医疗判断。",
   };
+}
+
+export function refreshReport(report: CareReport, entries: GrowthEntry[], now = new Date()): CareReport {
+  const { period, babyName, from, to, totalDays } = report;
+  return buildReportRange(entries, { period, babyName, from, to, totalDays, now });
+}
+
+export function reportSnapshotsDiffer(original: CareReport, current: CareReport): boolean {
+  return JSON.stringify([original.recordedDays, original.metrics, original.highlights]) !==
+    JSON.stringify([current.recordedDays, current.metrics, current.highlights]);
+}
+
+export function reportChanged(report: CareReport, entries: GrowthEntry[], now = new Date()): boolean {
+  return reportSnapshotsDiffer(report, refreshReport(report, entries, now));
 }
 
 export function parseCareReportRequest(text: string): CareReportRequest | null {

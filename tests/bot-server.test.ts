@@ -11,6 +11,53 @@ import type { BotChatResponse, BotMessage, BotRule, BotTurnResult } from "../ser
 const KEY = "k".repeat(40);
 const MCP_TOKEN = "m".repeat(40);
 
+test("Bot 写入只认有效宝宝，单宝宝旧调用可用，多宝宝确认不串档", async (context) => {
+  const server = await startServer();
+  context.after(server.close);
+  const post = (path: string, body: object) => fetch(server.base + path, {
+    method: "POST",
+    headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const chat = (body: object) => post("/sync/bot/chat", { text: "刚刚喂奶九十毫升", ...body });
+  assert.equal((await chat({ babyId: "gone" })).status, 404);
+  assert.equal((await chat({ babyId: 12 })).status, 400);
+  assert.equal((await chat({})).status, 200);
+  const profiles = ["b1", "b2"].map(id => ({ id, name: id, birthDate: "" }));
+  const setProfiles = (ids: typeof profiles) => post("/sync/push", { deviceId: "phone", singletons: { profiles: ids } });
+  await setProfiles(profiles);
+  assert.equal((await chat({})).status, 400);
+  const pending = await (await chat({ babyId: "b1", text: "刚测体温37.2度" })).json() as BotTurnResult;
+  const path = `/sync/bot/actions/${pending.assistantMessage.action!.id}/confirm`;
+  assert.equal((await post(path, { babyId: "b2" })).status, 409);
+  assert.equal((await post(path, {})).status, 400);
+  await setProfiles(profiles.slice(1));
+  assert.equal((await post(path, { babyId: "b1" })).status, 409);
+  const data = await (await post("/sync/pull", { deviceId: "other" })).json() as { records: {payload: {babyId: string}}[] };
+  assert.deepEqual(data.records.map(record => record.payload.babyId), ["b1"]);
+});
+
+test("HTTP 补录按子项校验时间，非法日期、额外字段和空值不能确认", async (context) => {
+  const server = await startServer();
+  context.after(server.close);
+  const post = (path: string, body: object) => fetch(server.base + path, {
+    method: "POST",
+    headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" },
+    body: JSON.stringify({ babyId: "b1", ...body }),
+  });
+  const turn = await (await post("/sync/bot/chat", { text: "昨晚喂奶九十毫升" })).json() as BotTurnResult;
+  const action = turn.assistantMessage.action!;
+  const path = `/sync/bot/actions/${action.id}/confirm`;
+  const stamp = "2026-01-03T12:15";
+  for (const times of [{}, [], { bad: stamp }, { [action.targetId]: "2026-02-30T11:00" }, { [action.targetId]: "2999-01-01T12:00" }]) {
+    assert.equal((await post(path, { times })).status, 400);
+  }
+  const confirmed = await post(path, { times: { [action.targetId]: stamp } });
+  assert.equal(confirmed.status, 200);
+  const data = await (await post("/sync/pull", { deviceId: "other" })).json() as { records: {payload: {capturedAt: string}}[] };
+  assert.deepEqual(data.records.map(record => record.payload.capturedAt), [stamp]);
+});
+
 async function startServer(dbPath = ":memory:") {
   const store = openStore(dbPath);
   store.push({

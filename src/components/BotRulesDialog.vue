@@ -2,9 +2,12 @@
 import { onMounted, ref } from "vue";
 import { BellRing } from "@lucide/vue";
 import ModalDialog from "./ModalDialog.vue";
+import { disablePush, enablePush, pushAvailable } from "../lib/push";
+import { syncApiRequest } from "../lib/sync-service";
 import type { BotRule, ProactiveRuleKind } from "../../server/bot/types";
 import {
   fetchBotRules,
+  fetchBotStatus,
   runProactiveNowApi,
   saveBotRulesApi,
   type BotRuleDefinition,
@@ -24,6 +27,35 @@ const loadFailed = ref(false);
 const busy = ref(false);
 const error = ref("");
 const info = ref("");
+const pushKey = ref<string | null>(null);
+const subscribed = ref(false);
+const supported = pushAvailable();
+
+async function togglePush() {
+  if (busy.value) return;
+  busy.value = true;
+  error.value = "";
+  info.value = "";
+  try {
+    if (subscribed.value) {
+      await disablePush(endpoint => syncApiRequest("POST", "/sync/bot/push/unsubscribe", { endpoint }));
+      subscribed.value = false;
+      info.value = "这台设备的系统通知已关闭。";
+    } else if (pushKey.value) {
+      await enablePush(pushKey.value, subscription => syncApiRequest("POST", "/sync/bot/push/subscribe", subscription));
+      subscribed.value = true;
+      info.value = "这台设备已订阅家庭提醒。";
+    }
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : "系统通知设置失败。";
+    if (subscribed.value) {
+      const registration = await navigator.serviceWorker.getRegistration("/").catch(() => undefined);
+      subscribed.value = Boolean(await registration?.pushManager.getSubscription().catch(() => null));
+    }
+  } finally {
+    busy.value = false;
+  }
+}
 
 function definitionOf(kind: ProactiveRuleKind) {
   return definitions.value.find((d) => d.ruleKind === kind);
@@ -116,7 +148,17 @@ async function runNow() {
   }
 }
 
-onMounted(() => void load());
+onMounted(async () => {
+  void load();
+  if (!supported) return;
+  try {
+    const registration = await navigator.serviceWorker.getRegistration("/");
+    subscribed.value = Boolean(await registration?.pushManager.getSubscription());
+    pushKey.value = (await fetchBotStatus()).pushPublicKey ?? null;
+  } catch {
+    pushKey.value = null;
+  }
+});
 </script>
 
 <template>
@@ -135,6 +177,17 @@ onMounted(() => void load());
       <button class="button button-secondary" type="button" @click="load">重试加载</button>
     </div>
     <template v-else>
+      <div class="rule-card push-setting">
+        <strong>本机系统通知</strong>
+        <small v-if="!supported">当前浏览器不支持系统通知，仍可在助手查看。</small>
+        <small v-else-if="!pushKey && !subscribed">家庭服务器暂未启用推送，提醒会保存在助手里。</small>
+        <template v-else>
+          <small>接收全家的提醒。锁屏只显示通用提示，点开后查看待处理事项。</small>
+          <button class="button button-secondary" type="button" :disabled="busy" @click="togglePush">
+            {{ subscribed ? "关闭本机通知" : "开启本机通知" }}
+          </button>
+        </template>
+      </div>
       <div class="quiet-row">
         <label>
           <span>夜间免打扰开始</span>
@@ -185,6 +238,11 @@ onMounted(() => void load());
 </template>
 
 <style scoped>
+.push-setting {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 12px;
+}
 .quiet-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

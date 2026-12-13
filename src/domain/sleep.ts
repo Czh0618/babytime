@@ -9,6 +9,7 @@ import { localDate, localDateTime } from "./date.ts";
  */
 
 export interface SleepSegment {
+  babyId?: string;
   start: string;
   /** null 表示进行中（尚未记录醒来）。 */
   end: string | null;
@@ -52,11 +53,14 @@ export function deriveSleepSegments(entries: GrowthEntry[]): SleepSegment[] {
     .filter((entry) => entry.care?.kind === "sleep" && entry.capturedAt)
     .sort((a, b) => a.capturedAt.localeCompare(b.capturedAt));
   const segments: SleepSegment[] = [];
-  let pending: { at: string; kind: SleepKind } | null = null;
+  const pending = new Map<string | undefined, { at: string; kind: SleepKind }>();
   for (const entry of events) {
     const care = entry.care!;
+    const baby = entry.babyId;
+    const current = pending.get(baby);
     if (care.durationMinutes && care.durationMinutes > 0) {
       segments.push({
+        ...(baby !== undefined ? { babyId: baby } : {}),
         start: entry.capturedAt,
         end: addMinutes(entry.capturedAt, care.durationMinutes),
         minutes: care.durationMinutes,
@@ -64,39 +68,67 @@ export function deriveSleepSegments(entries: GrowthEntry[]): SleepSegment[] {
         source: "duration",
         kind: kindOf(entry),
       });
-      pending = null;
+      pending.delete(baby);
       continue;
     }
     if (care.sleepState === "awake") {
-      if (pending) {
-        const diffMs = Date.parse(entry.capturedAt) - Date.parse(pending.at);
+      if (current) {
+        const diffMs = Date.parse(entry.capturedAt) - Date.parse(current.at);
         const minutes = diffMs / 60_000;
         if (minutes > 0 && diffMs <= ONGOING_LIMIT_MS)
           segments.push({
-            start: pending.at,
+            ...(baby !== undefined ? { babyId: baby } : {}),
+            start: current.at,
             end: entry.capturedAt,
             minutes,
             ongoing: false,
             source: "paired",
-            kind: pending.kind,
+            kind: current.kind,
           });
-        pending = null;
+        pending.delete(baby);
       }
       continue;
     }
     // asleep 或未标注状态都视为「睡着了」；连续两条只保留后一条。
-    pending = { at: entry.capturedAt, kind: kindOf(entry) };
+    pending.set(baby, { at: entry.capturedAt, kind: kindOf(entry) });
   }
-  if (pending)
+  for (const [baby, current] of pending)
     segments.push({
-      start: pending.at,
+      ...(baby !== undefined ? { babyId: baby } : {}),
+      start: current.at,
       end: null,
       minutes: null,
       ongoing: true,
       source: "ongoing",
-      kind: pending.kind,
+      kind: current.kind,
     });
-  return segments;
+  return segments.sort((a, b) => a.start.localeCompare(b.start));
+}
+
+export function mergeSleepIntervals(segments: SleepSegment[]): SleepSegment[] {
+  const merged: SleepSegment[] = [];
+  const lastByBaby = new Map<string | undefined, SleepSegment>();
+  const sorted = [...segments].sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
+  for (const segment of sorted) {
+    const start = Date.parse(segment.start);
+    const end = segment.end ? Date.parse(segment.end) : NaN;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || segment.ongoing || segment.minutes === null) {
+      merged.push({ ...segment });
+      continue;
+    }
+    const last = lastByBaby.get(segment.babyId);
+    if (last?.end && start < Date.parse(last.end)) {
+      if (end > Date.parse(last.end)) {
+        last.end = segment.end;
+        last.minutes = (end - Date.parse(last.start)) / 60_000;
+      }
+    } else {
+      const copy = { ...segment };
+      merged.push(copy);
+      lastByBaby.set(segment.babyId, copy);
+    }
+  }
+  return merged;
 }
 
 /**
@@ -156,7 +188,7 @@ export function sleepSummaryForDay(
   date: string,
 ): SleepDaySummary {
   const parts: number[] = [];
-  for (const segment of segments) {
+  for (const segment of mergeSleepIntervals(segments)) {
     for (const part of splitSegmentByDay(segment)) {
       if (part.date === date && part.minutes > 0) parts.push(part.minutes);
     }
@@ -190,7 +222,7 @@ export function sleepBreakdownForDay(
     nightMinutes: 0,
     catchUpMinutes: 0,
   };
-  for (const segment of segments) {
+  for (const segment of mergeSleepIntervals(segments)) {
     for (const part of splitSegmentByDay(segment)) {
       if (part.date !== date || part.minutes <= 0) continue;
       if (segment.kind === "night") result.nightMinutes += part.minutes;

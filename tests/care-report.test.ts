@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildCareReport, careReportText, parseCareReportRequest } from "../src/domain/care-report.ts";
+import * as reports from "../src/domain/care-report.ts";
 import type { CareObservation } from "../src/domain/care-types.ts";
 import type { GrowthEntry } from "../src/types.ts";
 
@@ -135,4 +136,48 @@ test("空报告明确暂无记录，亲喂未填奶量不产生零摄入结论",
   ], { period: "day", now });
   assert.equal(breast.metrics[0]!.value, "1 次");
   assert.equal(breast.metrics[1]!.value, "暂无记录");
+});
+
+test("报告的睡眠去重，喂养次数仍包含辅食和吸奶", () => {
+  const entries = [
+    entry("2026-12-01T01:00", { kind: "sleep", durationMinutes: 60, sourceText: "睡" }),
+    entry("2026-12-01T01:05", { kind: "sleep", durationMinutes: 60, sourceText: "睡" }),
+    entry("2026-12-01T09:00", { kind: "feeding", feedingMethod: "solid", sourceText: "辅食" }),
+    entry("2026-12-01T10:00", { kind: "feeding", feedingMethod: "pump", sourceText: "吸奶" }),
+  ];
+  const report = buildCareReport(entries, { period: "day", now: new Date(2026, 11, 1, 12) });
+  assert.equal(report.metrics[0]!.value, "2 次");
+  assert.equal(report.metrics[2]!.value, "1 小时 5 分");
+});
+
+test("补录后按原周期刷新，旧快照不变，生成时刻本身不算变更", () => {
+  assert.equal(typeof reports.refreshReport, "function");
+  assert.equal(typeof reports.reportChanged, "function");
+  const initial = [entry("2026-12-12T20:00", { kind: "feeding", amountMl: 90, sourceText: "奶" })];
+  const original = buildCareReport(initial, { period: "week", babyName: "宝宝甲", now: new Date(2026, 11, 12, 21, 1) });
+  const saved = structuredClone(original);
+  const later = new Date(2026, 11, 14, 9);
+  assert.equal(reports.reportChanged(original, initial, later), false);
+  const entries = [...initial, entry("2026-12-12T20:30", { kind: "feeding", amountMl: 80, sourceText: "奶" }), entry("2026-12-13T09:00", { kind: "feeding", amountMl: 50, sourceText: "奶" })];
+  assert.equal(reports.reportChanged(original, entries, later), true);
+  const refreshed = reports.refreshReport(original, entries, later);
+  assert.deepEqual([refreshed.from, refreshed.to, refreshed.totalDays], ["2026-12-07", "2026-12-12", 6]);
+  assert.equal(refreshed.metrics[1]!.value, "170 ml");
+  assert.equal(refreshed.generatedAt, later.toISOString());
+  assert.deepEqual(original, saved);
+  assert.equal(reports.reportChanged(refreshed, entries, later), false);
+});
+
+test("刷新按原范围纳入边界外配对的跨日睡眠", () => {
+  assert.equal(typeof reports.refreshReport, "function");
+  const original = buildCareReport([], { period: "day", now: new Date(2026, 11, 12, 21, 1) });
+  const entries = [
+    entry("2026-12-11T22:10", { kind: "sleep", sleepState: "asleep", sourceText: "睡" }),
+    entry("2026-12-12T02:13", { kind: "sleep", sleepState: "awake", sourceText: "醒" }),
+    entry("2026-12-12T22:10", { kind: "sleep", sleepState: "asleep", sourceText: "睡" }),
+    entry("2026-12-13T02:13", { kind: "sleep", sleepState: "awake", sourceText: "醒" }),
+  ];
+  const refreshed = reports.refreshReport(original, entries, new Date(2026, 11, 13, 9));
+  assert.equal(refreshed.metrics[2]!.value, "4 小时 3 分");
+  assert.equal(reports.reportChanged(original, entries, new Date(2026, 11, 13, 9)), true);
 });

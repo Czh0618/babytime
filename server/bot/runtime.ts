@@ -9,6 +9,7 @@ import {
 import { answerLocally } from "../../src/domain/agent-local.ts";
 import { guardMedicalOutput, MEDICAL_REPLY } from "../../src/domain/ai.ts";
 import { describeCare } from "../../src/domain/care-records.ts";
+import { writeDecision } from "../../src/domain/care-intent.ts";
 import { buildCareReport, careReportText, parseCareReportRequest } from "../../src/domain/care-report.ts";
 import { localDate } from "../../src/domain/date.ts";
 import { ageOn } from "../../src/domain/age.ts";
@@ -166,6 +167,9 @@ export async function handleBotChat(
   const cleanText = input.text.trim();
   const data = deps.loadData();
   const { babyId, profile, entries, includeUnscoped } = resolveBotProfile(data, input.babyId);
+  if (!profile || (!input.babyId && data.profiles.length !== 1)) {
+    throw new BotWriteConflict("请同步并选择有效的宝宝档案。");
+  }
   const { botStore } = deps;
   const requestId = input.requestId;
   const requestHash = requestId ? botRequestHash(babyId, input.text) : "";
@@ -181,6 +185,9 @@ export async function handleBotChat(
     botStore.transaction(() => {
       const existing = replay();
       if (existing) return existing;
+      if (!deps.loadData().profiles.some(item => item.id === babyId)) {
+        throw new BotWriteConflict("宝宝档案已经删除，请重新选择。");
+      }
       const userMessage = botStore.addMessage({ babyId, role: "user", content: cleanText, source: "chat", read: true });
       const { action, syncNow } = saveBotAction(plans, { ...deps, messageId: assistantId, babyId, now });
       for (const write of memoryWrites) write(userMessage.id);
@@ -247,11 +254,16 @@ export async function handleBotChat(
       }
       const batch: BotActionPlan[] = [];
       for (const draft of intent.drafts) {
+        const decision = writeDecision(draft.sourceText, draft.kind, draft.needsTimeConfirmation);
+        if (decision === "reject") {
+          return finish(() => ({ content: "请只描述已发生的照护事件，这批尚未保存。", meta: localMeta }));
+        }
         const built = createCareRecordEntry({
           babyId,
           kind: draft.kind,
           at: draft.capturedAt || undefined,
           needsTimeConfirmation: draft.needsTimeConfirmation,
+          timeHint: draft.timeHint,
           title: draft.title,
           note: draft.note,
           sourceText: draft.sourceText,
@@ -259,7 +271,7 @@ export async function handleBotChat(
           now,
         });
         if (!built.ok) return finish(() => ({ content: "整批尚未保存：" + built.error, meta: localMeta }));
-        batch.push(planCreateAction(built.entry, built.requireConfirm));
+        batch.push(planCreateAction(built.entry, built.requireConfirm || decision === "review"));
       }
       plans.push(...batch);
       return finish((action) => ({ ...writeReply(action!, batch), meta: localMeta }));
@@ -313,6 +325,7 @@ export async function handleBotChat(
     execute: (name, args) => {
       const plansBefore = plans.length;
       const outcome = executeBotTool(name, args, {
+        originalText: cleanText,
         babyId,
         profile,
         entries,

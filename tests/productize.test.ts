@@ -22,6 +22,14 @@ test("联网出口只有同步两处与 AI 一处，改动时同步更新 docs/P
   for (const file of callers) assert.ok(privacy.includes(file), `${file} 未写进隐私说明`);
 });
 
+test("推送和设备上报的联网出口列入隐私说明，通知脚本不读取家庭数据", () => {
+  const privacy = read("docs/PRIVACY.md");
+  for (const file of ["server/bot/push.ts", "public/push-sw.js", "scripts/observation-client.ts"]) {
+    assert.ok(privacy.includes(file), `${file} 未写进隐私说明`);
+  }
+  assert.doesNotMatch(read("public/push-sw.js"), /\b(?:fetch|indexedDB|importScripts|XMLHttpRequest|sendBeacon)\b/);
+});
+
 test("页面不加载第三方脚本、字体或样式", () => {
   assert.doesNotMatch(read("index.html"), /(src|href)="(https?:)?\/\//);
   for (const file of sources.filter((name) => /\.(css|vue)$/.test(name)))

@@ -12,11 +12,12 @@ const files = execFileSync(process.execPath, ["scripts/sync-files.ts"], { encodi
   .split("\n");
 
 test("同步服务的部署清单只含服务端、Bot、领域与数据代码，MCP 独立闭包仍保持只读最小集", () => {
-  for (const needed of ["server/sync.ts", "server/mcp.ts", "server/bot/runtime.ts", "src/domain/agent-tools.ts"]) {
+  for (const needed of ["server/sync.ts", "server/mcp.ts", "server/bot/runtime.ts", "src/domain/agent-tools.ts",
+    "server/observations/routes.ts", "server/bot/delivery.ts", "server/bot/report-refresh.ts", "src/domain/sound-events.ts"]) {
     assert.ok(files.includes(needed), needed);
   }
   for (const file of files) {
-    assert.match(file, /^(server(?:\/bot)?|src\/domain|src\/data)\/[\w.-]+\.ts$/, file);
+    assert.match(file, /^(server(?:\/(?:bot|observations))?|src\/domain|src\/data)\/[\w.-]+\.ts$/, file);
   }
   assert.deepEqual(files.filter((file) => /\/lib\/|workspace/.test(file)), []);
 

@@ -1,5 +1,6 @@
 import type { CareKind, VoiceDraft } from "./care-types.ts";
 import { parseVoiceTranscript } from "./voice-parser.ts";
+import { careIntent } from "./care-intent.ts";
 
 export interface ChatToolCall {
   id: string;
@@ -96,8 +97,6 @@ export function parseAgentReply(raw: string): { text: string; blocks: ReplyBlock
   return { text: rest.join("\n").trim(), blocks: blocks.slice(0, MAX_CARDS) };
 }
 
-const QUESTION =
-  /[?？吗呢]$|几点|几次|几回|多少|多久|多长|什么时候|啥时候|怎么样|如何|有没有|是不是|要不要|能不能|正常/;
 const REMOVE = /删掉|删除|删了|撤销/;
 const EDIT = /改成|改为|改一下|改到|写错|记错|其实是|应该是|不是.+是/;
 const ABOUT_LAST = /刚才那[次条顿]/;
@@ -117,10 +116,11 @@ export function classifyHomeInput(text: string, now = new Date()): HomeIntent {
   const source = text.trim();
   if (REMOVE.test(source)) return { kind: "remove" };
   if (EDIT.test(source)) return { kind: "edit" };
-  if (QUESTION.test(source)) return { kind: "ask" };
+  const intent = careIntent(source);
+  if (intent === "question") return { kind: "ask" };
   if (ABOUT_LAST.test(source)) return { kind: "edit" };
   const drafts = parseVoiceTranscript(source, now);
-  return drafts.some((draft) => draft.kind !== "note")
+  return intent === "event" && drafts.some((draft) => draft.kind !== "note")
     ? { kind: "record", drafts }
     : { kind: "unclear", drafts };
 }

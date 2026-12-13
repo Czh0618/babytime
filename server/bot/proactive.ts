@@ -1,6 +1,6 @@
 import { buildCareReport, careReportText, type CareReport } from "../../src/domain/care-report.ts";
 import { localDate } from "../../src/domain/date.ts";
-import { nextFeedingReference } from "../../src/domain/feeding.ts";
+import { milkFeeds, nextFeedingReference } from "../../src/domain/feeding.ts";
 import { buildHandoffSummary } from "../../src/domain/handoff.ts";
 import { healthCheckTasks } from "../../src/domain/health-checks.ts";
 import { deriveSleepSegments, formatMinutes, ongoingSleep } from "../../src/domain/sleep.ts";
@@ -276,9 +276,7 @@ function evaluateRule(options: {
   if (rule.ruleKind === "feeding_window_hint") {
     const ref = nextFeedingReference(entries, now);
     if (!ref || !ref.passed) return null;
-    const lastFeed = entries
-      .filter((e) => e.care?.kind === "feeding" && e.care.feedingMethod !== "pump" && e.capturedAt)
-      .sort((a, b) => b.capturedAt.localeCompare(a.capturedAt))[0];
+    const lastFeed = milkFeeds(entries, now).at(-1);
     const lastFeedMs = lastFeed ? Date.parse(lastFeed.capturedAt) : NaN;
     if (!lastFeed || !Number.isFinite(lastFeedMs) || now.getTime() - lastFeedMs > 24 * 60 * 60_000) return null;
     const firedKey = `feeding_window_hint:${lastFeed.capturedAt}`;
@@ -374,6 +372,14 @@ async function executeProactiveTick(
           read: false,
         });
         deps.botStore.markRuleFired(babyId, rule.ruleKind, outcome.firedKey, rule.config);
+        if (!isQuietHours(now, rule.config.quietStart, rule.config.quietEnd)) {
+          const expires = new Date(now.getTime() + 30 * 60_000);
+          const start = parseMinutes(rule.config.quietStart, 22 * 60);
+          const quiet = new Date(now);
+          quiet.setHours(Math.floor(start / 60), start % 60, 0, 0);
+          if (quiet <= now) quiet.setDate(quiet.getDate() + 1);
+          deps.botStore.delivery.enqueue(inserted.id, babyId, Math.min(expires.getTime(), quiet.getTime()));
+        }
         return inserted;
       });
       if (!msg) continue;

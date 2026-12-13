@@ -1,5 +1,6 @@
 import { ref } from "vue";
 import type { Transport } from "../domain/sync";
+import { disablePush, pushAvailable } from "./push.ts";
 
 /**
  * 家庭同步的本机配置与网络通道（docs/SYNC.md 第 7 节）。
@@ -57,20 +58,29 @@ export function refreshSyncState() {
   syncState.value.enabled = Boolean(config?.enabled);
 }
 
-export function saveSyncConfig(config: SyncConfig) {
+async function disconnectPush() {
+  if (!pushAvailable()) return;
+  await disablePush(endpoint => syncApiRequest("POST", "/sync/bot/push/unsubscribe", { endpoint }, 3000))
+    .catch(() => { syncState.value.error = "通知取消结果待核实，请在浏览器中检查本站通知权限。"; });
+}
+
+export async function saveSyncConfig(config: SyncConfig) {
   const key = config.key.trim();
   if (key.length < 32) throw new Error("家庭密钥至少 32 个字符，请从部署输出里完整复制。");
   const previous = readSyncConfig();
+  if (previous?.enabled && (!config.enabled || previous.key !== key)) await disconnectPush();
   storage()?.setItem(CONFIG_KEY, JSON.stringify({ key, enabled: config.enabled }));
   // 换了密钥（可能是另一台服务器）就从头全量同步。
   if (previous?.key !== key) resetSince();
   refreshSyncState();
 }
 
-export function clearSyncConfig() {
+export async function clearSyncConfig() {
+  syncState.value.error = "";
+  if (readSyncConfig()?.enabled) await disconnectPush();
   storage()?.removeItem(CONFIG_KEY);
   resetSince();
-  syncState.value.error = "";
+  syncState.value.lastAt = "";
   refreshSyncState();
 }
 
@@ -124,9 +134,11 @@ export function createTransport(key: string): Transport {
 
 export class SyncApiError extends Error {
   readonly status?: number;
-  constructor(message: string, status?: number) {
+  readonly outcome: "not_sent" | "unknown" | "rejected";
+  constructor(message: string, status?: number, outcome?: "not_sent" | "unknown" | "rejected") {
     super(message);
     this.status = status;
+    this.outcome = outcome ?? (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429 ? "rejected" : "unknown");
   }
 }
 
@@ -137,10 +149,10 @@ export async function syncApiRequest<T>(
   timeoutMs = TIMEOUT_MS,
 ): Promise<T> {
   const unavailable = syncUnavailableReason();
-  if (unavailable) throw new Error(unavailable);
+  if (unavailable) throw new SyncApiError(unavailable, undefined, "not_sent");
   const config = readSyncConfig();
   if (!config || !config.enabled) {
-    throw new Error("还没有开启多设备同步。");
+    throw new SyncApiError("还没有开启多设备同步。", undefined, "not_sent");
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -179,7 +191,7 @@ export async function syncApiRequest<T>(
     throw new SyncApiError("当前同步服务暂不支持该 Bot 接口。", 404);
   }
   if (response.status === 405 || !data) {
-    throw new SyncApiError("当前同步服务暂不支持该 Bot 接口。", response.status);
+    throw new SyncApiError("当前同步服务暂不支持该 Bot 接口。", response.status, response.ok ? "unknown" : undefined);
   }
   if (!response.ok) {
     throw new SyncApiError(data.error ?? `服务端返回 ${response.status}。`, response.status);

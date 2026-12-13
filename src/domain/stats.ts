@@ -2,6 +2,7 @@ import type { GrowthEntry } from "../types.ts";
 import { localDate } from "./date.ts";
 import {
   deriveSleepSegments,
+  mergeSleepIntervals,
   splitSegmentByDay,
   type SleepSegment,
 } from "./sleep.ts";
@@ -77,7 +78,7 @@ export function aggregateByDay(
     }
   }
   // 睡眠由「睡着/醒来」配对而来，跨午夜时分别计入两天。
-  for (const segment of deriveSleepSegments(entries)) {
+  for (const segment of mergeSleepIntervals(deriveSleepSegments(entries))) {
     for (const part of splitSegmentByDay(segment)) {
       const bucket = buckets.get(part.date);
       if (bucket) {
@@ -122,19 +123,22 @@ export function nightSummary(
     return time >= start.getTime() && time < end.getTime();
   };
   // 醒来可能是单独一条「醒来」，也可能是带时长睡眠的结束时刻（快记「醒来」、补记）。
-  const wakeCount =
-    entries.filter(
-      (entry) =>
-        entry.care?.kind === "sleep" &&
-        entry.care.sleepState === "awake" &&
-        inWindow(entry.capturedAt),
-    ).length +
-    segments.filter(
-      (segment) =>
-        segment.source === "duration" && segment.end && inWindow(segment.end),
-    ).length;
+  const wakes = new Map<string | undefined, Set<number>>();
+  const addWake = (babyId: string | undefined, at: string) => {
+    if (!inWindow(at)) return;
+    const times = wakes.get(babyId) ?? new Set<number>();
+    times.add(Date.parse(at));
+    wakes.set(babyId, times);
+  };
+  for (const entry of entries)
+    if (entry.care?.kind === "sleep" && entry.care.sleepState === "awake")
+      addWake(entry.babyId, entry.capturedAt);
+  for (const segment of segments)
+    if (segment.source === "duration" && segment.end)
+      addWake(segment.babyId, segment.end);
+  const wakeCount = [...wakes.values()].reduce((count, times) => count + times.size, 0);
   let longestSleepMinutes = 0;
-  for (const segment of segments) {
+  for (const segment of mergeSleepIntervals(segments)) {
     if (!segment.end || segment.minutes === null) continue;
     const overlap =
       Math.min(Date.parse(segment.end), end.getTime()) -

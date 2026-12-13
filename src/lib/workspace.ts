@@ -581,8 +581,11 @@ export function useWorkspace() {
   }
 
   async function saveVoiceEntries(drafts: VoiceDraft[], batchId: string) {
+    const targetBabyId = activeId.value;
     let count = 0;
     await update((next) => {
+      if (targetBabyId !== next.activeProfileId || !next.profiles.some(profile => profile.id === targetBabyId))
+        throw new Error("宝宝档案已切换，请核对后再保存。");
       count = addVoiceEntries(next, drafts, batchId);
     });
     return count;
@@ -819,7 +822,7 @@ export function useWorkspace() {
     storageError.value = "";
     notifyPeers();
     // 清空本机也清掉家庭密钥，否则下次同步会把服务器上的记录全部拉回来。
-    clearSyncConfig();
+    await clearSyncConfig();
     clearMediaProgress();
     clearAgentChats();
   }

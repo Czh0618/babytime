@@ -1,5 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import * as timerDomain from "../src/domain/timer.ts";
+import type { GrowthEntry } from "../src/types.ts";
 import {
   elapsedSeconds,
   feedingSideMinutes,
@@ -15,6 +17,59 @@ import {
 } from "../src/domain/timer.ts";
 
 const at = (iso: string) => new Date(iso);
+
+const sleepingEntry = (id: string, capturedAt: string, sleepState: "asleep" | "awake" = "asleep"): GrowthEntry => ({
+  id, title: "睡眠", note: "", capturedAt, tag: "睡眠", milestone: false, favorite: false,
+  care: { kind: "sleep", sleepState, sourceText: "睡眠" },
+});
+
+const syncFresh = { configured: true, enabled: true, running: false, error: "", lastAt: "2026-11-07T15:55:00" };
+
+test("亲喂到期只提示核对，暂停和恢复后仍保留原计时", () => {
+  const timer = startTimer(at("2026-11-07T15:00"), "left", "b1");
+  assert.equal(timerDomain.careReminderState(timer, [], syncFresh, at("2026-11-07T15:59:59")).feeding, null);
+  const paused = pauseTimer(timer, at("2026-11-07T15:10"));
+  const snapshot = structuredClone(paused);
+  const result = timerDomain.careReminderState(paused, [], syncFresh, at("2026-11-07T16:00"));
+  assert.deepEqual(result.feeding, paused);
+  assert.deepEqual(paused, snapshot);
+  assert.equal(elapsedSeconds(paused, at("2026-11-07T16:00")), 600);
+  assert.equal(timerDomain.careReminderState(null, [], syncFresh, at("2026-11-07T16:00")).feeding, null);
+});
+
+test("长睡眠只提示未闭合的最近睡着记录，忽略未来、已醒和已补时长", () => {
+  const now = at("2026-11-07T16:00");
+  const asleep = sleepingEntry("asleep", "2026-11-07T13:00");
+  const future = sleepingEntry("future", "2026-11-08T13:00", "awake");
+  assert.equal(timerDomain.careReminderState(null, [asleep, future], syncFresh, now).sleep?.id, "asleep");
+  assert.equal(timerDomain.careReminderState(null, [sleepingEntry("short", "2026-11-07T13:01")], syncFresh, now).sleep, null);
+  assert.equal(timerDomain.careReminderState(null, [asleep, sleepingEntry("awake", "2026-11-07T15:00", "awake")], syncFresh, now).sleep, null);
+  const duration = sleepingEntry("duration", "2026-11-07T15:00");
+  duration.care!.durationMinutes = 30;
+  assert.equal(timerDomain.careReminderState(null, [asleep, duration], syncFresh, now).sleep, null);
+  assert.equal(timerDomain.careReminderState(null, [sleepingEntry("old", "2026-11-05T13:00")], syncFresh, now).sleep?.id, "old");
+});
+
+test("睡眠提醒遇到旧同步、失败或暂停时要求先同步，本机亲喂不受影响", () => {
+  const now = at("2026-11-07T16:00");
+  const asleep = sleepingEntry("asleep", "2026-11-07T12:00");
+  const feeding = startTimer(at("2026-11-07T14:00"));
+  for (const state of [
+    { ...syncFresh, lastAt: "2026-11-07T15:44:59" },
+    { ...syncFresh, lastAt: "" },
+    { ...syncFresh, lastAt: "2026-11-07T16:01:00" },
+    { ...syncFresh, error: "离线" },
+    { ...syncFresh, enabled: false },
+  ]) {
+    const result = timerDomain.careReminderState(feeding, [asleep], state, now);
+    assert.equal(result.needsSync, true);
+    assert.equal(result.feeding, feeding);
+    assert.equal(result.sleep, asleep);
+  }
+  assert.equal(timerDomain.careReminderState(null, [asleep], { ...syncFresh, lastAt: "2026-11-07T15:45:00" }, now).needsSync, false);
+  assert.equal(timerDomain.careReminderState(null, [asleep], { ...syncFresh, configured: false, enabled: false, lastAt: "" }, now).needsSync, false);
+  assert.equal(timerDomain.careReminderState(null, [], { ...syncFresh, lastAt: "" }, now).needsSync, false);
+});
 
 test("损坏或缺失的计时状态一律当作没有计时", () => {
   assert.equal(parseActiveTimer(null), null);

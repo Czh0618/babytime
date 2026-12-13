@@ -147,3 +147,13 @@ test("指标取值：睡眠换算成小时", () => {
   assert.equal(metricValue(day!, "diaper"), 1);
   assert.equal(metricValue(day!, "intake"), 0);
 });
+
+test("重叠时长去重后按自然日分摊", () => {
+  const duration = (at: string, minutes: number) => entry(at, { kind: "sleep", durationMinutes: minutes, sourceText: "睡" });
+  const days = aggregateByDay([
+    duration("2026-11-06T22:10", 243),
+    duration("2026-11-07T01:00", 60),
+    duration("2026-11-07T01:05", 60),
+  ], 2, TODAY);
+  assert.deepEqual(days.map((day) => day.sleepMinutes), [110, 133]);
+});

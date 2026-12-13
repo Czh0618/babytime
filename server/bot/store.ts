@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { openDeliveryStore } from "./delivery.ts";
 import { MAX_MESSAGE_BATCH, type MessageOperation } from "../../src/domain/message-management.ts";
 import type {
   BotAction,
@@ -110,6 +111,7 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
     );
   `);
 
+  const delivery = openDeliveryStore(db, clock);
   const messageColumns = new Set((db.prepare("pragma table_info(bot_messages)").all() as Row[]).map((column) => column.name));
   for (const column of ["archived_ms", "deleted_ms"]) {
     if (!messageColumns.has(column)) db.exec(`alter table bot_messages add column ${column} integer`);
@@ -143,7 +145,8 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
     getAction: db.prepare("select * from bot_actions where id = ?"),
     updateActionStatus: db.prepare(`update bot_actions set status = ?, resolved_ms = ?,
-      before_json = coalesce(?, before_json), after_json = coalesce(?, after_json) where id = ?`),
+      before_json = coalesce(?, before_json), after_json = coalesce(?, after_json),
+      after_summary = coalesce(?, after_summary), summary = coalesce(?, summary) where id = ?`),
     listMemoriesByBaby: db.prepare(
       "select * from bot_memories where deleted = 0 and ((scope = 'baby' and baby_id = ?) or scope = 'family') order by updated_ms desc",
     ),
@@ -179,7 +182,14 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
   };
 
   function rowToAction(row: Row): BotAction {
+    const items = row.status === "pending" && row.action_kind === "create"
+      ? parseJson<unknown>(row.after_json, []) : [];
+    const timePrompts = Array.isArray(items) ? items.flatMap(item =>
+      item?.kind === "entry" && item.payload?.capturedAt === ""
+        ? [{ id: item.payload.id, hint: item.payload.care?.sourceText || item.payload.title }]
+        : []) : [];
     return {
+      ...(timePrompts.length ? { timePrompts } : {}),
       id: String(row.id),
       messageId: String(row.message_id),
       babyId: String(row.baby_id),
@@ -199,6 +209,8 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
 
   function rowToMessage(row: Row): BotMessage {
     const deleted = row.deleted_ms != null;
+    const processed = !deleted && row.source === "proactive"
+      ? delivery.getProcessed(String(row.baby_id), String(row.id)) : null;
     const actionId = !deleted && typeof row.action_id === "string" ? row.action_id : null;
     const actionRow = actionId ? (q.getAction.get(actionId) as Row | undefined) : undefined;
     const parsedMeta = parseJson<unknown>(row.meta_json, {});
@@ -211,6 +223,7 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
         }
       : rawMeta;
     return {
+      ...(processed ? { processedMs: processed.processedMs } : {}),
       id: String(row.id),
       babyId: String(row.baby_id),
       role: row.role as BotRole,
@@ -370,6 +383,7 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
         if (operation === "archive") q.archiveMessage.run(now, now, id);
         else if (operation === "restore") q.restoreMessage.run(id);
         else q.deleteMessage.run(now, now, id);
+        if (operation !== "restore") delivery.cancelMessage(id);
       }
       return { ok: true, ids: selected, operation, unread: unreadByBaby()[babyId] ?? 0 };
     });
@@ -378,6 +392,14 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
   function getMessage(id: string): BotMessage | undefined {
     const row = q.getMessage.get(id) as Row | undefined;
     return row ? rowToMessage(row) : undefined;
+  }
+
+  function pendingReminders(babyIds: string[]): BotMessage[] {
+    return (db.prepare(`select m.* from bot_messages m
+      left join bot_processed_messages p on p.message_id=m.id
+      where m.source='proactive' and m.deleted_ms is null and m.archived_ms is null
+        and m.baby_id in (select value from json_each(?)) and p.message_id is null
+      order by m.created_ms desc, m.id desc limit 30`).all(JSON.stringify(babyIds)) as Row[]).map(rowToMessage);
   }
 
   function markRead(babyId: string, beforeMs = clock()): number {
@@ -432,22 +454,7 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
       resolvedMs,
     );
     q.updateMsgAction.run(id, input.messageId);
-    return {
-      id,
-      messageId: input.messageId,
-      babyId: input.babyId,
-      status: input.status,
-      actionKind: input.actionKind,
-      targetKind: "entry",
-      targetId: input.targetId,
-      beforeJson: input.beforeJson,
-      afterJson: input.afterJson,
-      ...(input.beforeSummary ? { beforeSummary: input.beforeSummary } : {}),
-      ...(input.afterSummary ? { afterSummary: input.afterSummary } : {}),
-      summary: input.summary,
-      createdMs: now,
-      resolvedMs,
-    };
+    return getAction(id)!;
   }
 
   function getAction(id: string): BotAction | undefined {
@@ -458,10 +465,11 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
   function updateActionStatus(
     id: string,
     status: BotActionStatus,
-    snapshots?: Pick<BotAction, "beforeJson" | "afterJson">,
+    snapshots?: Pick<BotAction, "beforeJson" | "afterJson"> & { correctedSummary?: string },
   ): BotAction | undefined {
     const now = tick();
-    q.updateActionStatus.run(status, now, snapshots?.beforeJson ?? null, snapshots?.afterJson ?? null, id);
+    const corrected = snapshots?.correctedSummary ?? null;
+    q.updateActionStatus.run(status, now, snapshots?.beforeJson ?? null, snapshots?.afterJson ?? null, corrected, corrected, id);
     return getAction(id);
   }
 
@@ -494,6 +502,7 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
   }
 
   function reset(): void {
+    delivery.reset();
     db.exec("delete from bot_turns; delete from bot_actions; delete from bot_messages; delete from bot_memories; delete from bot_rules;");
   }
 
@@ -612,6 +621,7 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
   }
 
   return {
+    delivery,
     transaction,
     reset,
     getTurn,
@@ -621,6 +631,7 @@ export function openBotStore(db: DatabaseSync, clock: () => number = Date.now) {
     updateMessageMeta,
     updateMessageContent,
     getMessage,
+    pendingReminders,
     listMessages,
     listMessagePage,
     manageMessages,

@@ -148,6 +148,29 @@ test("空日与多段合计、最长一段", () => {
   });
 });
 
+test("重叠睡眠只统计一次，独立小睡和进行中保持独立", () => {
+  const duration = (at: string, minutes: number) => entry(at, { kind: "sleep", durationMinutes: minutes, sourceText: "睡" });
+  const segments = deriveSleepSegments([
+    duration("2026-11-07T01:00", 60),
+    duration("2026-11-07T01:05", 60),
+    duration("2026-11-07T09:00", 30),
+    entry("2026-11-07T11:00", asleep()),
+  ]);
+  assert.deepEqual(sleepSummaryForDay(segments, "2026-11-07"), {
+    totalMinutes: 95, longestMinutes: 65, segmentCount: 2,
+  });
+});
+
+test("不同宝宝的睡眠互不配对或合并", () => {
+  const segments = deriveSleepSegments([
+    { ...entry("2026-11-07T01:00", asleep()), babyId: "a" },
+    { ...entry("2026-11-07T01:05", asleep()), babyId: "b" },
+    { ...entry("2026-11-07T02:00", awake()), babyId: "a" },
+    { ...entry("2026-11-07T02:05", awake()), babyId: "b" },
+  ]);
+  assert.equal(sleepSummaryForDay(segments, "2026-11-07").totalMinutes, 120);
+});
+
 test("时长文案", () => {
   assert.equal(formatMinutes(45), "45 分钟");
   assert.equal(formatMinutes(120), "2 小时");

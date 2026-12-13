@@ -62,12 +62,16 @@ import {
 } from "../lib/agent-chat";
 import {
   cancelBotActionApi,
+  classifyBotChatError,
   confirmBotActionApi,
   deleteBotMemoryApi,
   fetchBotFeed,
   fetchBotStatus,
+  getBotChatRecoveries,
   markBotFeedRead,
   manageBotMessagesApi,
+  refreshReportApi,
+  resolveReminder,
   sendBotChat,
   undoBotActionApi,
 } from "../lib/bot-service";
@@ -216,6 +220,8 @@ interface FeedItem {
   proposal?: EditProposal;
   edited?: boolean;
   proactive?: boolean;
+  processedMs?: number;
+  reportChanged?: boolean;
   action?: BotAction;
   savedMemories?: BotMemorySummary[];
   report?: CareReport;
@@ -291,6 +297,8 @@ const messageItems = computed<FeedItem[]>(() => cloudMode.value
       cards: msg.cards,
       note: msg.role === "assistant" ? toFeedNote(msg) : undefined,
       proactive: msg.source === "proactive",
+      processedMs: msg.processedMs,
+      reportChanged: msg.reportChanged,
       action: msg.action,
       savedMemories: msg.meta?.savedMemories,
       report: msg.meta?.report,
@@ -423,12 +431,21 @@ watch(visibleMessages, () => {
   selectedIds.value = new Set([...selectedIds.value].filter((id) => available.has(id)));
 });
 
+function reloadWhenVisible() {
+  if (!document.hidden && props.syncEnabled && !managementBusy.value && !selecting.value && !deleteIds.value)
+    void loadCloudBot();
+}
+
 onMounted(() => {
+  document.addEventListener("visibilitychange", reloadWhenVisible);
+  window.addEventListener("online", reloadWhenVisible);
   if (props.syncEnabled) void loadCloudBot();
   else if (messages.value.length) scrollToEnd();
 });
 
 onBeforeUnmount(() => {
+  document.removeEventListener("visibilitychange", reloadWhenVisible);
+  window.removeEventListener("online", reloadWhenVisible);
   disposed = true;
   ++loadSeq;
 });
@@ -577,6 +594,23 @@ async function ask(text: string, edit = false) {
   }
 }
 
+const recovery = ref<{ text: string; requests: { requestId: string }[] }>();
+
+async function checkRecovery(text: string) {
+  const babyId = props.profileId;
+  if (!window.isSecureContext && !props.syncEnabled) return false;
+  try {
+    const requests = await getBotChatRecoveries(babyId, text);
+    if (disposed || babyId !== props.profileId) return true;
+    if (!requests.length) return false;
+    recovery.value = { text, requests };
+    return true;
+  } catch (error) {
+    cloudError.value = error instanceof Error ? error.message : "请核实云端记录。";
+    return true;
+  }
+}
+
 async function record(text: string, drafts: VoiceDraft[]) {
   if (!canDirectSaveVoice(drafts, "local")) {
     push({ kind: "reply", from: "agent", text: "这条需要你核对一下再保存，已经打开确认窗口。" });
@@ -585,6 +619,10 @@ async function record(text: string, drafts: VoiceDraft[]) {
   }
   activity.value = { kind: "sending_chat" };
   try {
+    if (await checkRecovery(text)) {
+      input.value = text;
+      return;
+    }
     if (await props.save(drafts, createId()))
       lastSaved.value = push({
         kind: "reply",
@@ -626,7 +664,7 @@ function cancelEdit(message: Pick<FeedItem, "id">) {
   updateLocalMessage(message.id, (target) => cancelProposalMessage(target));
 }
 
-async function submitCloud(text: string) {
+async function submitCloud(text: string, options: { requestId?: string; newOperation?: boolean } = {}) {
   const targetBabyId = props.profileId;
   ++loadSeq;
   loadingFeed.value = false;
@@ -648,8 +686,9 @@ async function submitCloud(text: string) {
   });
   void scrollToEnd();
   try {
-    const res = await sendBotChat(targetBabyId, text);
+    const res = await sendBotChat(targetBabyId, text, { ...options, requireChoice: true });
     if (disposed || targetBabyId !== props.profileId) return;
+    if (recovery.value?.text === text) recovery.value = undefined;
     optimisticChatIds.delete(optimisticId);
     if (channel.value.mode === "cloud_degraded") {
       sendChannel({ type: "PROBE_SUCCEEDED", clientModelSupported: channel.value.clientModelSupported });
@@ -672,11 +711,10 @@ async function submitCloud(text: string) {
     if (disposed || targetBabyId !== props.profileId) return;
     optimisticChatIds.delete(optimisticId);
     cloudMessages.value = cloudMessages.value.filter((m) => m.id !== optimisticId);
-    const isOfflineFailure =
-      err instanceof SyncApiError && (err.status === undefined || err.status >= 500);
-    if (isOfflineFailure) {
+    const outcome = classifyBotChatError(err);
+    if (outcome === "not_sent" && !options.requestId && !options.newOperation) {
       const intent = classifyHomeInput(text);
-      if (intent.kind === "record" && canDirectSaveVoice(intent.drafts, "local")) {
+      if (intent.kind === "record" && canDirectSaveVoice(intent.drafts, "local") && !await checkRecovery(text)) {
         const savedOffline = await props.save(intent.drafts, createId());
         if (savedOffline) {
           const reason = "当前连不上同步服务，已先记在本机，恢复连接后会自动同步。";
@@ -689,9 +727,43 @@ async function submitCloud(text: string) {
     if (!input.value.trim()) input.value = text;
     const reason = err instanceof Error ? err.message : "发送失败，请重试。";
     cloudError.value = reason;
-    if (isOfflineFailure) sendChannel({ type: "PROBE_FAILED", reason });
+    if (outcome === "unknown") {
+      await checkRecovery(text);
+      sendChannel({ type: "PROBE_FAILED", reason });
+    }
   } finally {
     activity.value = { kind: "idle" };
+  }
+}
+
+async function resolveRecovery(requestId?: string) {
+  if (!recovery.value || !cloudMode.value || busy.value) return;
+  const { text } = recovery.value;
+  recovery.value = undefined;
+  if (input.value.trim() === text) input.value = "";
+  await submitCloud(text, requestId ? { requestId } : { newOperation: true });
+}
+
+async function updateNotice(item: FeedItem, refresh: boolean) {
+  if (managementBusy.value || selecting.value) return;
+  const babyId = props.profileId;
+  const seq = ++loadSeq;
+  loadingFeed.value = true;
+  cloudError.value = "";
+  try {
+    const result = refresh ? await refreshReportApi(babyId, item.id) : await resolveReminder(babyId, item.id);
+    if (disposed || seq !== loadSeq || babyId !== props.profileId) return;
+    if (refresh) {
+      returnToConversation();
+      await nextTick();
+      if (seq === loadSeq) await loadCloudBot();
+    } else {
+      cloudMessages.value = cloudMessages.value.map(message => message.id === item.id ? { ...message, processedMs: result.message.processedMs } : message);
+    }
+  } catch (error) {
+    if (!disposed && seq === loadSeq) cloudError.value = error instanceof Error ? error.message : "操作失败，请刷新重试。";
+  } finally {
+    if (seq === loadSeq) loadingFeed.value = false;
   }
 }
 
@@ -703,19 +775,26 @@ async function requestReport() {
   await submitCloud(reportRequest.value);
 }
 
+const correctedTimes = ref<Record<string, string>>({});
+
 async function handleCloudAction(action: BotAction, op: "confirm" | "cancel" | "undo") {
-  if (busy.value || !allowBusinessActions.value) return;
+  if (busy.value || !allowBusinessActions.value || action.babyId !== props.profileId) return;
   ++loadSeq;
   loadingFeed.value = false;
   activity.value = { kind: "resolving_action", actionId: action.id, op };
   cloudError.value = "";
   try {
+    const times = action.timePrompts && Object.fromEntries(
+      action.timePrompts.map(field => [field.id, correctedTimes.value[field.id]]),
+    );
     const res =
       op === "confirm"
-        ? await confirmBotActionApi(action.id)
+        ? await confirmBotActionApi(action.id, action.babyId, times)
         : op === "cancel"
-          ? await cancelBotActionApi(action.id)
-          : await undoBotActionApi(action.id);
+          ? await cancelBotActionApi(action.id, action.babyId)
+          : await undoBotActionApi(action.id, action.babyId);
+    if (disposed || props.profileId !== action.babyId) return;
+    for (const field of action.timePrompts ?? []) delete correctedTimes.value[field.id];
     cloudMessages.value = cloudMessages.value.map((msg) => {
       if (msg.actionId !== action.id) return msg;
       if (res.message) return res.message;
@@ -729,7 +808,8 @@ async function handleCloudAction(action: BotAction, op: "confirm" | "cancel" | "
       }
     }
   } catch (err) {
-    cloudError.value = err instanceof Error ? err.message : "操作失败。";
+    if (!disposed && action.babyId === props.profileId)
+      cloudError.value = err instanceof Error ? err.message : "操作失败。";
   } finally {
     activity.value = { kind: "idle" };
   }
@@ -883,6 +963,18 @@ function choose(message: FeedItem, action: "record" | "ask") {
       <small>按自然周、自然月汇总已同步的记录，当前周期统计至生成时刻。无需调用模型。</small>
     </form>
     <p v-if="cloudError" class="form-error" role="alert">{{ cloudError }}</p>
+    <div v-if="recovery && conversationView && !selecting" class="recovery-panel" role="status">
+      <strong>待核实 · 云端可能已经保存</strong>
+      <p>{{ recovery.text }}</p>
+      <div v-if="cloudMode" class="agent-actions">
+        <button v-for="(pending, index) in recovery.requests" :key="pending.requestId" class="button button-secondary small"
+          type="button" :disabled="busy" @click="resolveRecovery(pending.requestId)">
+          重试原消息{{ recovery.requests.length > 1 ? ` ${index + 1}` : "" }}
+        </button>
+        <button class="button button-ghost small" type="button" :disabled="busy" @click="resolveRecovery()">这是另一次，单独记录</button>
+      </div>
+      <small v-else>请恢复同步后重试这条消息。</small>
+    </div>
     <p v-if="managementInfo" class="message-management-note" role="status">{{ managementInfo }}</p>
     <p v-if="loadingFeed" class="message-management-note" role="status">正在读取消息…</p>
     <div ref="log" class="agent-log" role="log" aria-live="polite">
@@ -965,10 +1057,14 @@ function choose(message: FeedItem, action: "record" | "ask") {
           <dd>{{ message.action.afterSummary }}</dd>
         </dl>
         <div v-if="allowBusinessActions && message.action?.status === 'pending'" class="agent-actions">
+          <label v-for="field in message.action.timePrompts" :key="field.id" class="agent-time-field">
+            {{ field.hint }} · 补填发生时间
+            <input v-model="correctedTimes[field.id]" type="datetime-local" :max="localDateTime()" :disabled="busy" required />
+          </label>
           <button
             class="button button-primary small"
             type="button"
-            :disabled="busy"
+            :disabled="busy || message.action.timePrompts?.some(field => !correctedTimes[field.id])"
             @click="handleCloudAction(message.action!, 'confirm')"
           >
             {{ message.action.actionKind === 'delete' ? '确认删除' : '确认保存' }}
@@ -1008,11 +1104,17 @@ function choose(message: FeedItem, action: "record" | "ask") {
           </button>
         </div>
         <div v-if="!selecting && message.proactive" class="agent-actions">
+          <small v-if="message.processedMs">家人已处理 · {{ datedTime(localDateTime(new Date(message.processedMs))) }}</small>
+          <button v-else-if="allowBusinessActions" class="button button-secondary small" type="button" :disabled="managementBusy" @click="updateNotice(message, false)">
+            标为已处理
+          </button>
           <button class="button button-secondary small" type="button" @click="askAboutProactive(message)">
             针对这条追问
           </button>
         </div>
+        <small v-if="message.report">统计截至 {{ localDateTime(new Date(message.report.generatedAt)).replace("T", " ") }}{{ message.reportChanged ? " · 此期间的记录已更新" : "" }}</small>
         <div v-if="!selecting && message.report" class="agent-actions">
+          <button v-if="message.reportChanged" class="button button-secondary small" type="button" :disabled="managementBusy" @click="updateNotice(message, true)">生成新版</button>
           <button class="button button-secondary small" type="button" @click="selectedReport = message.report">
             <Share2 :size="15" />分享卡片
           </button>
@@ -1343,6 +1445,29 @@ button.agent-card {
   align-items: center;
   gap: 8px;
   margin-top: 8px;
+}
+.recovery-panel {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+.recovery-panel p {
+  max-height: 5em;
+  overflow-y: auto;
+  margin: 4px 0;
+}
+.agent-time-field {
+  display: grid;
+  gap: 6px;
+  flex-basis: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.agent-time-field input {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
 }
 .agent-actions .button {
   min-height: 44px;

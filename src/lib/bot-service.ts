@@ -20,71 +20,90 @@ import { AIServiceError, aiChatMessages, readAIConfig } from "./ai-service.ts";
 import { SyncApiError, syncApiRequest } from "./sync-service.ts";
 
 const CHAT_TIMEOUT_MS = 50_000;
-const PENDING_CHAT_TTL_MS = 5 * 60_000;
-
 interface PendingChatEntry {
   requestId: string;
   ts: number;
   modelReplySent?: boolean;
+  others?: PendingChatEntry[];
 }
 
-const pendingChats = new Map<string, PendingChatEntry>();
+export type BotChatErrorKind = "not_sent" | "unknown" | "rejected";
 
-function readStoredPending(storageKey: string, now: number): PendingChatEntry | undefined {
-  try {
-    const raw = window.sessionStorage.getItem(storageKey);
-    if (!raw) return undefined;
-    const parsed = JSON.parse(raw) as unknown;
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      typeof (parsed as PendingChatEntry).requestId === "string" &&
-      typeof (parsed as PendingChatEntry).ts === "number"
-    ) {
-      const entry = parsed as PendingChatEntry;
-      if (now - entry.ts <= PENDING_CHAT_TTL_MS) return entry;
-      window.sessionStorage.removeItem(storageKey);
-      return undefined;
-    }
-  } catch {
-    try {
-      window.sessionStorage.removeItem(storageKey);
-    } catch {}
+export class BotChatError extends Error {
+  readonly outcome: BotChatErrorKind;
+  constructor(message: string, outcome: BotChatErrorKind, cause?: unknown) {
+    super(message, { cause });
+    this.outcome = outcome;
   }
-  return undefined;
 }
 
-function storePending(key: string, storageKey: string | undefined, entry: PendingChatEntry): void {
-  pendingChats.set(key, entry);
-  if (!storageKey) return;
+export function classifyBotChatError(error: unknown): BotChatErrorKind {
+  if (error instanceof BotChatError || error instanceof SyncApiError) return error.outcome;
+  return "unknown";
+}
+
+async function pendingChatKey(babyId: string, input: string): Promise<string> {
   try {
-    window.sessionStorage.setItem(storageKey, JSON.stringify(entry));
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([babyId, input.trim()])));
+    return "babytime.bot.pending." + Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  } catch (error) {
+    throw new BotChatError("无法安全保存请求凭证，请检查浏览器设置。", "unknown", error);
+  }
+}
+
+function pendingStorage(): Storage {
+  try {
+    if (typeof localStorage !== "undefined" && localStorage) return localStorage;
+  } catch {}
+  throw new BotChatError("无法读取请求凭证，请检查浏览器存储设置。", "unknown");
+}
+
+function readPending(key: string): PendingChatEntry[] {
+  try {
+    const storage = pendingStorage();
+    const primary = storage.getItem(key);
+    const raw = primary ?? (typeof window !== "undefined" ? window.sessionStorage?.getItem(key) : null);
+    if (!raw) return [];
+    const value = JSON.parse(raw) as PendingChatEntry;
+    if (!value || typeof value.requestId !== "string" || typeof value.ts !== "number") throw new Error();
+    const entries = [value, ...(Array.isArray(value.others) ? value.others : [])];
+    if (entries.some((entry) => typeof entry.requestId !== "string" || typeof entry.ts !== "number")) throw new Error();
+    if (primary === null) storage.setItem(key, raw);
+    return entries.map(({ requestId, ts, modelReplySent }) => ({ requestId, ts, ...(modelReplySent ? { modelReplySent } : {}) }));
+  } catch (error) {
+    throw new BotChatError("无法读取请求凭证，请检查浏览器存储设置。", "unknown", error);
+  }
+}
+
+function writePending(key: string, entries: PendingChatEntry[]): void {
+  const value = entries.length ? JSON.stringify({ ...entries[0], ...(entries.length > 1 ? { others: entries.slice(1) } : {}) }) : null;
+  try {
+    const storage = pendingStorage();
+    if (value === null) storage.removeItem(key);
+    else storage.setItem(key, value);
+  } catch (error) {
+    throw new BotChatError("无法保存请求凭证，请检查浏览器存储设置。", "unknown", error);
+  }
+  try {
+    if (value === null) window.sessionStorage?.removeItem(key);
+    else window.sessionStorage?.setItem(key, value);
   } catch {}
 }
 
-function clearPending(key: string, storageKey: string | undefined, requestId: string): void {
-  if (pendingChats.get(key)?.requestId === requestId) pendingChats.delete(key);
-  if (!storageKey) return;
-  try {
-    const raw = window.sessionStorage.getItem(storageKey);
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as Partial<PendingChatEntry>;
-    if (parsed.requestId === requestId) window.sessionStorage.removeItem(storageKey);
-  } catch {}
+function clearPending(key: string, requestId: string): void {
+  writePending(key, readPending(key).filter((entry) => entry.requestId !== requestId));
 }
 
-async function pendingChatKey(input: string): Promise<string | undefined> {
-  try {
-    if (!window.sessionStorage || !globalThis.crypto?.subtle) return undefined;
-    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
-    const hex = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
-    return "babytime.bot.pending." + hex;
-  } catch {
-    return undefined;
-  }
+export async function getBotChatRecovery(babyId: string, text: string): Promise<{ requestId: string } | undefined> {
+  return (await getBotChatRecoveries(babyId, text))[0];
+}
+
+export async function getBotChatRecoveries(babyId: string, text: string): Promise<Array<{ requestId: string }>> {
+  return readPending(await pendingChatKey(babyId, text)).map(({ requestId }) => ({ requestId }));
 }
 
 export interface BotStatusResponse {
+  pushPublicKey?: string | null;
   ok: boolean;
   clientModelSupported?: boolean;
   unreadByBaby: Record<string, number>;
@@ -113,6 +132,20 @@ export function fetchBotStatus(): Promise<BotStatusResponse> {
   return syncApiRequest<BotStatusResponse>("GET", "/sync/bot/status");
 }
 
+export function pendingReminders(): Promise<{ messages: BotMessage[] }> {
+  return syncApiRequest("GET", "/sync/bot/reminders/pending");
+}
+
+export function resolveReminder(babyId: string, messageId: string): Promise<{ changed: boolean; message: BotMessage }> {
+  return syncApiRequest("POST", "/sync/bot/reminders/resolve", {
+    babyId, messageId, deviceId: localStorage.getItem("babytime.deviceId"),
+  });
+}
+
+export function refreshReportApi(babyId: string, messageId: string): Promise<{ message: BotMessage }> {
+  return syncApiRequest("POST", "/sync/bot/reports/refresh", { babyId, messageId });
+}
+
 export function fetchBotFeed(babyId: string, options: number | BotFeedOptions = 60): Promise<BotFeedResponse> {
   const query = typeof options === "number" ? { limit: options } : options;
   const qs = new URLSearchParams({ babyId, limit: String(query.limit ?? 60) });
@@ -134,15 +167,22 @@ export function manageBotMessagesApi(
   return syncApiRequest("POST", "/sync/bot/messages/batch", { babyId, ids, operation });
 }
 
-export async function sendBotChat(babyId: string, text: string): Promise<BotTurnResult> {
-  const now = Date.now();
-  const key = JSON.stringify([babyId, text.trim()]);
-  const storageKey = await pendingChatKey(key);
-  const inMemory = pendingChats.get(key);
-  const freshMemory = inMemory && now - inMemory.ts <= PENDING_CHAT_TTL_MS ? inMemory : undefined;
-  const stored = storageKey ? readStoredPending(storageKey, now) : undefined;
-  const entry: PendingChatEntry = stored ?? freshMemory ?? { requestId: createId(), ts: now };
-  storePending(key, storageKey, entry);
+export async function sendBotChat(
+  babyId: string,
+  text: string,
+  options: { newOperation?: boolean; requestId?: string; requireChoice?: boolean } = {},
+): Promise<BotTurnResult> {
+  const key = await pendingChatKey(babyId, text);
+  const pending = readPending(key);
+  if (pending.length && options.requireChoice && !options.newOperation && !options.requestId)
+    throw new BotChatError("有相同内容的消息待核实，请选择重试或单独记录。", "unknown");
+  if (options.newOperation && options.requestId) throw new BotChatError("无法同时新建和重试请求。", "unknown");
+  const previous = options.newOperation ? undefined : options.requestId
+    ? pending.find((item) => item.requestId === options.requestId)
+    : pending[0];
+  if (options.requestId && !previous) throw new BotChatError("找不到待重试的请求。", "unknown");
+  const entry: PendingChatEntry = previous ?? { requestId: createId(), ts: Date.now() };
+  if (!previous) writePending(key, [...pending, entry]);
   const config = readAIConfig();
   const activeModel = config?.enabled ? config : undefined;
   const request = { babyId, text, requestId: entry.requestId, ...(activeModel ? { useClientModel: true } : {}) };
@@ -156,6 +196,8 @@ export async function sendBotChat(babyId: string, text: string): Promise<BotTurn
     modelResponse ? Math.max(1, deadline - Date.now()) : CHAT_TIMEOUT_MS,
   );
   try {
+    if (typeof navigator !== "undefined" && navigator.onLine === false)
+      throw new BotChatError("当前设备离线。", "not_sent");
     let result = await submit();
     while ("modelRequest" in result) {
       const { id, messages, tools } = result.modelRequest;
@@ -171,27 +213,22 @@ export async function sendBotChat(babyId: string, text: string): Promise<BotTurn
       }
       if (!entry.modelReplySent) {
         entry.modelReplySent = true;
-        storePending(key, storageKey, entry);
+        writePending(key, readPending(key).map((item) => item.requestId === entry.requestId ? entry : item));
       }
       result = await submit({ id, reply });
     }
-    clearPending(key, storageKey, entry.requestId);
+    clearPending(key, entry.requestId);
     return result;
   } catch (error) {
-    if (
-      error instanceof SyncApiError &&
-      error.status !== undefined &&
-      error.status >= 400 &&
-      error.status < 500 &&
-      error.status !== 408 &&
-      error.status !== 429
-    ) {
-      clearPending(key, storageKey, entry.requestId);
+    const outcome = classifyBotChatError(error);
+    if (!previous && !entry.modelReplySent && (outcome === "not_sent" || outcome === "rejected")) {
+      clearPending(key, entry.requestId);
+      throw new BotChatError(error instanceof Error ? error.message : "请求失败。", outcome, error);
     }
-    if (entry.modelReplySent && error instanceof SyncApiError && (error.status === undefined || error.status >= 500)) {
-      throw new Error("没收到云端处理结果，请重试同一条消息。", { cause: error });
-    }
-    throw error;
+    const message = entry.modelReplySent && outcome === "unknown"
+      ? "没收到云端处理结果，请重试同一条消息。"
+      : error instanceof Error ? error.message : "没收到云端处理结果，请重试同一条消息。";
+    throw new BotChatError(message, "unknown", error);
   } finally {
     clearTimeout(timer);
   }
@@ -205,6 +242,8 @@ const inFlightActions = new Map<
 function runActionOnce(
   actionId: string,
   op: "confirm" | "cancel" | "undo",
+  babyId: string,
+  times?: Record<string, string>,
 ): Promise<{ ok: boolean; action: BotAction; message?: BotMessage; syncNow: number | null }> {
   const existing = inFlightActions.get(actionId);
   if (existing) return existing;
@@ -213,7 +252,7 @@ function runActionOnce(
     action: BotAction;
     message?: BotMessage;
     syncNow: number | null;
-  }>("POST", `/sync/bot/actions/${encodeURIComponent(actionId)}/${op}`, {}).finally(() => {
+  }>("POST", `/sync/bot/actions/${encodeURIComponent(actionId)}/${op}`, { babyId, times }).finally(() => {
     inFlightActions.delete(actionId);
   });
   inFlightActions.set(actionId, request);
@@ -222,20 +261,24 @@ function runActionOnce(
 
 export function confirmBotActionApi(
   actionId: string,
+  babyId: string,
+  times?: Record<string, string>,
 ): Promise<{ ok: boolean; action: BotAction; message?: BotMessage; syncNow: number | null }> {
-  return runActionOnce(actionId, "confirm");
+  return runActionOnce(actionId, "confirm", babyId, times);
 }
 
 export function cancelBotActionApi(
   actionId: string,
+  babyId: string,
 ): Promise<{ ok: boolean; action: BotAction; message?: BotMessage; syncNow: number | null }> {
-  return runActionOnce(actionId, "cancel");
+  return runActionOnce(actionId, "cancel", babyId);
 }
 
 export function undoBotActionApi(
   actionId: string,
+  babyId: string,
 ): Promise<{ ok: boolean; action: BotAction; message?: BotMessage; syncNow: number | null }> {
-  return runActionOnce(actionId, "undo");
+  return runActionOnce(actionId, "undo", babyId);
 }
 
 export function fetchBotMemories(babyId: string): Promise<{ memories: BotMemory[] }> {

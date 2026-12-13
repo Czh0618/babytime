@@ -2,6 +2,8 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { cancelBotAction, confirmBotAction, undoBotAction, type BotPushFn } from "./actions.ts";
 import { normalizeMemoryInput, saveMemoryEntry } from "./memory.ts";
 import { createBotModelExchange } from "./model-exchange.ts";
+import { markReportChanges, refreshBotReport } from "./report-refresh.ts";
+import type { PushSubscriptionData } from "./push.ts";
 import {
   mergedRulesForBaby,
   normalizeRuleConfig,
@@ -22,6 +24,7 @@ interface BodyResult {
 }
 
 export interface BotRouterDeps {
+  pushPublicKey?: string | null;
   botStore: BotStore;
   loadData: () => BotDataSnapshot;
   pushRecords: BotPushFn;
@@ -99,8 +102,13 @@ export function createBotRouter(deps: BotRouterDeps) {
       return send(res, 400, { error: "模型回复格式不正确。" });
     }
 
-    const rawBabyId = typeof body.babyId === "string" ? body.babyId : undefined;
-    const babyId = rawBabyId || resolveBotProfile(loadData()).babyId;
+    if (body.babyId !== undefined && (typeof body.babyId !== "string" || !body.babyId.trim())) {
+      return send(res, 400, { error: "宝宝档案标识无效。" });
+    }
+    const data = loadData();
+    if (!body.babyId && data.profiles.length > 1) return send(res, 400, { error: "请先选择宝宝。" });
+    const { babyId, profile } = resolveBotProfile(data, body.babyId as string | undefined);
+    if (!profile) return send(res, 404, { error: "找不到宝宝档案，请同步后重新选择。" });
     const requestHash = requestId ? botRequestHash(babyId, text) : "";
     const pending = requestId ? pendingTurns.get(requestId) : undefined;
     if (pending && pending.requestHash !== requestHash) {
@@ -120,7 +128,7 @@ export function createBotRouter(deps: BotRouterDeps) {
     }
     if (!turn) {
       const exchange = useClientModel ? createBotModelExchange() : undefined;
-      const result = handleBotChat({ babyId: rawBabyId, text, requestId, now }, {
+      const result = handleBotChat({ babyId, text, requestId, now }, {
         botStore, loadData, pushRecords, chat: exchange?.chat, signal: exchange?.signal,
       });
       turn = { babyId, requestHash, result, exchange };
@@ -155,8 +163,51 @@ export function createBotRouter(deps: BotRouterDeps) {
       return send(res, 200, {
         ok: true,
         clientModelSupported: true,
+        pushPublicKey: deps.pushPublicKey ?? null,
         unreadByBaby: botStore.unreadByBaby(),
       });
+    }
+    if (req.method === "POST" && (path === "/sync/bot/push/subscribe" || path === "/sync/bot/push/unsubscribe")) {
+      const parsed = await readJsonBody(req);
+      if (parsed.status) return send(res, parsed.status, { error: parsed.error });
+      const body = parsed.body!;
+      if (path.endsWith("/unsubscribe")) {
+        if (typeof body.endpoint !== "string") return send(res, 400, { error: "缺少订阅地址。" });
+        botStore.delivery.unsubscribeEndpoint(body.endpoint);
+      } else {
+        if (!deps.pushPublicKey) return send(res, 409, { error: "家庭服务器还没有开启系统通知。" });
+        try {
+          botStore.delivery.subscribe(body as unknown as PushSubscriptionData);
+        } catch {
+          return send(res, 400, { error: "此设备的推送订阅无效或暂不支持。" });
+        }
+      }
+      return send(res, 200, { ok: true });
+    }
+    if (req.method === "GET" && path === "/sync/bot/reminders/pending") {
+      const ids = loadData().profiles.flatMap(profile => profile.id ? [profile.id] : []);
+      return send(res, 200, { messages: botStore.pendingReminders(ids) });
+    }
+    if (req.method === "POST" && (path === "/sync/bot/reminders/resolve" || path === "/sync/bot/reports/refresh")) {
+      const parsed = await readJsonBody(req);
+      if (parsed.status) return send(res, parsed.status, { error: parsed.error });
+      const { babyId, messageId, deviceId } = parsed.body!;
+      if (typeof babyId !== "string" || typeof messageId !== "string") {
+        return send(res, 400, { error: "请选择宝宝和消息。" });
+      }
+      const data = loadData();
+      if (path.endsWith("/refresh")) {
+        const message = refreshBotReport(botStore, data, babyId, messageId, now);
+        return message ? send(res, 200, { message }) : send(res, 404, { error: "报告不存在或已删除。" });
+      }
+      const item = botStore.getMessage(messageId);
+      if (!data.profiles.some(profile => profile.id === babyId) || item?.babyId !== babyId ||
+          item.source !== "proactive" || item.deletedMs != null || item.archivedMs != null) {
+        return send(res, 404, { error: "找不到当前宝宝的提醒。" });
+      }
+      const actor = typeof deviceId === "string" && /^[\w-]{1,128}$/.test(deviceId) ? deviceId : "family";
+      const changed = botStore.delivery.markProcessed(babyId, messageId, actor);
+      return send(res, 200, { changed, message: botStore.getMessage(messageId) });
     }
     if (path === "/sync/bot/feed" && req.method === "GET") {
       const babyId = params.get("babyId") || loadData().profiles[0]?.id || "default";
@@ -167,7 +218,9 @@ export function createBotRouter(deps: BotRouterDeps) {
           before: params.get("before") ?? undefined,
           limit: Number(params.get("limit") ?? 60),
         });
-        return { babyId, ...page, unread: botStore.unreadByBaby()[babyId] ?? 0 };
+        const messages = page.messages.some(message => message.meta.report)
+          ? markReportChanges(page.messages, loadData(), babyId, now) : page.messages;
+        return { babyId, ...page, messages, unread: botStore.unreadByBaby()[babyId] ?? 0 };
       });
     }
     if (path === "/sync/bot/feed/read" && req.method === "POST") {
@@ -201,6 +254,19 @@ export function createBotRouter(deps: BotRouterDeps) {
       const actionId = safeDecodeParam(actionMatch[1]!);
       if (!actionId) return send(res, 400, { error: "参数编码不正确。" });
       const op = actionMatch[2]!;
+      const parsed = await readJsonBody(req);
+      if (parsed.status) return send(res, parsed.status, { error: parsed.error });
+      const { babyId, times } = parsed.body!;
+      const action = botStore.getAction(actionId);
+      if (!action) return send(res, 404, { error: "找不到这个操作。" });
+      const { profiles } = loadData();
+      if (babyId === undefined && profiles.length > 1) return send(res, 400, { error: "请先选择宝宝。" });
+      if ((babyId !== undefined && babyId !== action.babyId) || !profiles.some(profile => profile.id === action.babyId)) {
+        return send(res, 409, { error: "宝宝档案已变化，请同步后重新选择。" });
+      }
+      if (times !== undefined && (op !== "confirm" || !isObject(times) || Object.values(times).some(time => typeof time !== "string"))) {
+        return send(res, 400, { error: "请核对每条记录的发生时间。" });
+      }
       if (op === "cancel") {
         const resCancel = cancelBotAction(actionId, botStore);
         if (!resCancel.ok) return send(res, resCancel.status, { error: resCancel.error });
@@ -209,7 +275,7 @@ export function createBotRouter(deps: BotRouterDeps) {
       }
       const resOp =
         op === "confirm"
-          ? confirmBotAction(actionId, { botStore, loadData, pushRecords, now })
+          ? confirmBotAction(actionId, { botStore, loadData, pushRecords, now, times: times as Record<string, string> | undefined })
           : undoBotAction(actionId, { botStore, loadData, pushRecords, now });
       if (!resOp.ok) return send(res, resOp.status, { error: resOp.error });
       const message = botStore.getMessage(resOp.action.messageId);

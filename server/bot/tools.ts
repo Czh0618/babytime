@@ -4,6 +4,7 @@ import type { ChatTool, ToolOutcome } from "../../src/domain/agent.ts";
 import { ageOn } from "../../src/domain/age.ts";
 import { buildStatsDigest, DIAPER_STATES } from "../../src/domain/ai.ts";
 import { describeCare } from "../../src/domain/care-records.ts";
+import { writeDecision } from "../../src/domain/care-intent.ts";
 import {
   BREAST_SIDES,
   CARE_LABELS,
@@ -22,6 +23,7 @@ import { validateEntry } from "../../src/domain/records.ts";
 import { deriveSleepSegments, ongoingSleep } from "../../src/domain/sleep.ts";
 import { aggregateByDay, nightSummary } from "../../src/domain/stats.ts";
 import { defaultVaccinePlan, vaccineTasks } from "../../src/domain/vaccines.ts";
+import { parseVoiceTranscript } from "../../src/domain/voice-parser.ts";
 import type { BabyProfile, GrowthEntry, VaccinationRecord } from "../../src/types.ts";
 import {
   BotWriteConflict,
@@ -42,6 +44,7 @@ export interface BotRef {
 
 export interface BotToolContext {
   babyId: string;
+  originalText: string;
   profile?: BabyProfile;
   entries: GrowthEntry[];
   vaccinations: VaccinationRecord[];
@@ -64,7 +67,7 @@ const ALL_CARE_KINDS: readonly CareKind[] = [
   "measurement",
 ];
 
-const HIGH_SENSITIVE_KINDS = new Set<CareKind>(["temperature", "medicine", "vaccination"]);
+const HIGH_SENSITIVE_KINDS = new Set<CareKind>(["temperature", "medicine", "vaccination", "measurement"]);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const AT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
 const MAX_SPAN_DAYS = 31;
@@ -557,6 +560,7 @@ export function createCareRecordEntry(input: {
   kind: CareKind;
   at?: string;
   needsTimeConfirmation?: boolean;
+  timeHint?: string;
   title?: string;
   note?: string;
   sourceText?: string;
@@ -565,9 +569,9 @@ export function createCareRecordEntry(input: {
 }): { ok: true; entry: GrowthEntry; requireConfirm: boolean } | { ok: false; error: string } {
   const fields = input.fields ?? {};
   let capturedAt = localDateTime(input.now);
-  let requireConfirm = Boolean(input.needsTimeConfirmation) || HIGH_SENSITIVE_KINDS.has(input.kind);
+  const requireConfirm = Boolean(input.needsTimeConfirmation) || HIGH_SENSITIVE_KINDS.has(input.kind);
   if (input.at !== undefined && input.at !== "") {
-    if (!AT_RE.test(input.at) || Number.isNaN(Date.parse(input.at))) {
+    if (!AT_RE.test(input.at) || localDateTime(new Date(input.at)) !== input.at) {
       return { ok: false, error: "时间格式需要写成 YYYY-MM-DDTHH:mm。" };
     }
     const maxAllowed = localDateTime(new Date(input.now.getTime() + 5 * 60_000));
@@ -604,7 +608,39 @@ export function createCareRecordEntry(input: {
   };
   const err = validateEntry(entry);
   if (err) return { ok: false, error: err };
+  if (input.needsTimeConfirmation) {
+    entry.capturedAt = "";
+    if (input.timeHint && !care.sourceText.includes(input.timeHint)) {
+      const hint = input.timeHint.slice(0, 499);
+      care.sourceText = `${care.sourceText.slice(0, 499 - hint.length)} ${hint}`;
+    }
+  }
   return { ok: true, entry, requireConfirm };
+}
+
+export function assessCareRecordEvidence(
+  originalText: string,
+  kind: CareKind,
+  fields: Record<string, unknown>,
+  now: Date,
+  at?: string,
+) {
+  const text = originalText.trim();
+  const initial = writeDecision(text, kind, false);
+  if (initial === "reject") return { decision: "reject" as const, needsTimeConfirmation: false, sourceText: text };
+  const drafts = parseVoiceTranscript(text, now);
+  const candidates = drafts.filter((draft) => draft.kind === kind);
+  const provided = Object.entries(fields).filter(([key, value]) =>
+    ALL_SAFE_FIELDS.includes(key as typeof ALL_SAFE_FIELDS[number]) && value !== undefined && value !== null);
+  const matches = candidates.filter((draft) => provided.every(([key, value]) =>
+    isDeepStrictEqual(draft[key as keyof typeof draft], value)));
+  const match = matches.find(draft => draft.capturedAt === at) ?? matches[0];
+  const candidate = match ?? candidates[0] ?? drafts.find((draft) => draft.needsTimeConfirmation);
+  const needsTimeConfirmation = Boolean(candidate?.needsTimeConfirmation ||
+    (at && candidate && at !== candidate.capturedAt) || (at && !candidate));
+  const decision = !match || needsTimeConfirmation || initial === "review" || (matches.length > 1 && !at)
+    ? "review" : writeDecision(match.sourceText, kind, false);
+  return { decision, needsTimeConfirmation, sourceText: text, timeHint: candidate?.timeHint, match, candidates };
 }
 
 function createRecordTool(args: Record<string, unknown>, context: BotToolContext): ToolOutcome {
@@ -615,23 +651,49 @@ function createRecordTool(args: Record<string, unknown>, context: BotToolContext
   if (context.plans.length >= MAX_CREATE_BATCH) {
     return fail("一次最多记录 12 条，请分批发送。");
   }
-  const fields =
+  let fields =
     args.fields && typeof args.fields === "object" && !Array.isArray(args.fields)
       ? (args.fields as Record<string, unknown>)
       : {};
+  if (kind === "feeding" && FEEDING_METHODS.includes(fields.feedingMethod as typeof FEEDING_METHODS[number])) {
+    const otherFields = Object.entries(fields).filter(([key, value]) =>
+      key !== "feedingMethod" && ALL_SAFE_FIELDS.includes(key as typeof ALL_SAFE_FIELDS[number]) && value !== undefined && value !== null);
+    const candidates = parseVoiceTranscript(context.originalText ?? "", context.now).filter((draft) =>
+      draft.kind === "feeding" && otherFields.every(([key, value]) => isDeepStrictEqual(draft[key as keyof typeof draft], value)));
+    if (candidates.length && candidates.every((draft) => draft.feedingMethod === undefined)) {
+      fields = { ...fields };
+      delete fields.feedingMethod;
+    }
+  }
+  const evidence = assessCareRecordEvidence(context.originalText ?? "", kind, fields, context.now,
+    typeof args.at === "string" ? args.at : undefined);
+  if (evidence.decision === "reject") return fail("这句话是提问或计划，不能作为已发生的记录。");
+  if (evidence.match) {
+    fields = { ...fields };
+    for (const key of ALL_SAFE_FIELDS) {
+      if (evidence.match[key] !== undefined) fields[key] ??= evidence.match[key];
+    }
+  }
+  const sameKind = context.plans.flatMap(plan => plan.after).filter(record =>
+    record.kind === "entry" && record.payload.care?.kind === kind);
+  if (sameKind.length && sameKind.length >= (evidence.candidates?.length ?? 0)) {
+    return fail("同一句照护事件已处理，请核对是否重复。");
+  }
   const built = createCareRecordEntry({
     babyId: context.babyId,
     kind,
-    at: typeof args.at === "string" ? args.at : undefined,
-    needsTimeConfirmation: args.needsTimeConfirmation === true,
+    at: typeof args.at === "string" && args.at ? args.at : evidence.match?.capturedAt,
+    needsTimeConfirmation: args.needsTimeConfirmation === true || evidence.needsTimeConfirmation,
+    timeHint: evidence.timeHint,
     title: typeof args.title === "string" ? args.title : undefined,
     note: typeof args.note === "string" ? args.note : undefined,
-    sourceText: typeof args.sourceText === "string" ? args.sourceText : undefined,
+    sourceText: evidence.sourceText,
     fields,
     now: context.now,
   });
   if (!built.ok) return fail(built.error);
-  const { entry, requireConfirm } = built;
+  const { entry } = built;
+  const requireConfirm = built.requireConfirm || evidence.decision === "review";
   const summary = entrySummaryText(entry);
   context.plans.push(planCreateAction(entry, requireConfirm));
   return {

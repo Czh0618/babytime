@@ -32,6 +32,23 @@ function reportSetup(entries: GrowthEntry[]) {
   return { store, botStore, loadData: store.botData };
 }
 
+test("喂奶提醒排除辅食、吸奶和未来记录", async (t) => {
+  const entries = ["06:00", "09:00", "12:00", "15:00"].map((time) => reportEntry(time, `2026-11-29T${time}`, "b1"));
+  entries.push(
+    { ...reportEntry("solid", "2026-11-29T16:00", "b1"), care: { kind: "feeding", feedingMethod: "solid", sourceText: "辅食" } },
+    { ...reportEntry("pump", "2026-11-29T17:00", "b1"), care: { kind: "feeding", feedingMethod: "pump", sourceText: "吸奶" } },
+    reportEntry("future", "2026-11-29T20:00", "b1"),
+  );
+  const deps = reportSetup(entries);
+  t.after(() => deps.store.close());
+  deps.botStore.upsertRule("b1", "feeding_window_hint", true, { offsetMinutes: 30 });
+  const messages = await runProactiveTick(deps, new Date(2026, 10, 29, 18, 31));
+  const message = messages.find((item) => item.meta.ruleKind === "feeding_window_hint");
+  assert.ok(message);
+  assert.match(message.content, /18:00/);
+  assert.equal(message.cards[0]?.entryId, "15:00");
+});
+
 test("周报默认开启，周一计划时刻生成上周快照，并发及重新打开数据库均不重发", async (t) => {
   const deps = reportSetup([reportEntry("weekly", "2026-11-29T08:00", "b1")]);
   t.after(() => deps.store.close());

@@ -23,27 +23,39 @@ onMounted(() => {
   if (saved) Object.assign(form, saved);
 });
 
-function save() {
+const saving = ref(false);
+
+async function save() {
+  if (saving.value) return;
+  saving.value = true;
   try {
-    saveSyncConfig({ ...form });
+    await saveSyncConfig({ ...form });
     emit("saved");
     emit("close");
   } catch (error) {
     messageKind.value = "error";
     message.value = error instanceof Error ? error.message : "没能保存同步设置。";
+  } finally {
+    saving.value = false;
   }
 }
 
-function remove() {
-  clearSyncConfig();
+async function remove() {
+  if (saving.value) return;
+  saving.value = true;
+  try {
+    await clearSyncConfig();
+  } finally {
+    saving.value = false;
+  }
   Object.assign(form, { key: "", enabled: true });
   messageKind.value = "info";
-  message.value = "已清除本机的家庭密钥，同步已关闭；本机记录和服务器上的数据都没有动。";
+  message.value = `已清除本机的家庭密钥，同步已关闭。${syncState.value.error}`;
 }
 </script>
 
 <template>
-  <ModalDialog title="多设备同步" subtitle="FAMILY SYNC" @close="emit('close')">
+  <ModalDialog title="多设备同步" subtitle="FAMILY SYNC" :busy="saving" @close="emit('close')">
     <p class="modal-lead">
       填入部署时打印的家庭密钥，这台设备就会和家人的设备同步成长记录。同步失败不影响本机使用，联网后会自动重试。
     </p>
@@ -98,11 +110,12 @@ function remove() {
         {{ message }}
       </p>
       <div class="sync-actions">
-        <button class="button button-primary" type="submit" :disabled="!!unavailable">
+        <button class="button button-primary" type="submit" :disabled="saving || !!unavailable">
           <RefreshCw :size="15" />保存并同步
         </button>
         <button
           v-if="syncState.configured"
+          :disabled="saving"
           class="button button-ghost"
           type="button"
           @click="remove"

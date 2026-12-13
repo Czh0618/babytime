@@ -17,6 +17,9 @@ import { join } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { handleMcp, type McpData } from "./mcp.ts";
+import { createObservationRouter } from "./observations/routes.ts";
+import { createWebPush } from "./bot/push.ts";
+import { dispatchWebPush } from "./bot/channel.ts";
 import {
   BotWriteConflict,
   createBotRouter,
@@ -337,6 +340,7 @@ export function createHandler({
   mediaDir = process.env.BABYTIME_MEDIA_DIR ?? DEFAULT_MEDIA_DIR,
   clock = Date.now,
   botStore,
+  pushPublicKey = null,
 }: {
   store: Store;
   key: string;
@@ -346,6 +350,7 @@ export function createHandler({
   mediaDir?: string;
   clock?: () => number;
   botStore?: BotStore;
+  pushPublicKey?: string | null;
 }) {
   if (!key || key.length < 32) throw new Error("BABYTIME_SYNC_KEY 至少 32 个字符。");
   // 两者相同的话，交给外部助手的「只读」令牌就能写记录、取原片。
@@ -543,8 +548,18 @@ export function createHandler({
   }
 
   const activeBotStore = botStore ?? openBotStore(store.db, clock);
+  const observations = createObservationRouter({
+    db: store.db,
+    loadData: store.botData,
+    pushRecords: records => store.push({ deviceId: "observation", records }),
+    clock,
+    readJsonBody: req => readJsonBody(req, 8192),
+    send,
+  });
+  let nextCleanup = 0;
   const pushBotRecords: BotPushFn = (records) => store.push({ deviceId: "babytime-bot", records });
   const botRouter = createBotRouter({
+    pushPublicKey,
     botStore: activeBotStore,
     loadData: store.botData,
     pushRecords: pushBotRecords,
@@ -563,7 +578,15 @@ export function createHandler({
     try {
       if (path === "/sync/mcp") return await mcpRoute(req, res);
       const auth = req.headers.authorization ?? "";
-      if (!auth.startsWith("Bearer ") || !sameKey(auth.slice(7), key))
+      const isFamily = auth.startsWith("Bearer ") && sameKey(auth.slice(7), key);
+      if (path === "/sync/observations" || path.startsWith("/sync/observations/")) {
+        if (isFamily && clock() >= nextCleanup) {
+          observations.purge(clock());
+          nextCleanup = clock() + 86_400_000;
+        }
+        return await observations.handle(req, res, path, url.searchParams, isFamily);
+      }
+      if (!isFamily)
         return send(res, 401, { error: "家庭密钥不正确。" });
       if (path.startsWith("/sync/media/"))
         return await mediaRoute(req, res, path, url.searchParams);
@@ -579,12 +602,15 @@ export function createHandler({
       }
       if (path === "/sync/push") {
         if (!validPush(body)) return send(res, 400, { error: "同步数据结构不正确。" });
-        return send(res, 200, store.push(body));
+        const result = store.push(body);
+        if (body.singletons?.profiles) observations.reconcileProfiles();
+        return send(res, 200, result);
       }
       if (path === "/sync/reset") {
         if (body.confirm !== "清空同步数据") return send(res, 400, { error: "缺少确认口令。" });
         deleteMediaFiles(store.reset());
         activeBotStore.reset();
+        observations.reset();
         botRouter.clearPendingTurns();
         return send(res, 200, { ok: true });
       }
@@ -617,6 +643,18 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     },
   );
   const botStore = openBotStore(store.db);
+  const push = createWebPush({
+    enabled: process.env.BABYTIME_PUSH_ENABLED === "1",
+    publicKey: process.env.BABYTIME_PUSH_PUBLIC_KEY,
+    privateKey: process.env.BABYTIME_PUSH_PRIVATE_KEY,
+    subject: process.env.BABYTIME_PUSH_SUBJECT,
+  });
+  if (push.enabled) {
+    const deliver = () => dispatchWebPush(botStore.delivery, push)
+      .catch(() => console.error("提醒投递暂时失败，将按队列重试。"));
+    void deliver();
+    setInterval(deliver, 30_000).unref();
+  }
   setInterval(() => {
     void runProactiveTick({ botStore, loadData: store.botData }, new Date()).catch(
       (error) => console.error(error instanceof Error ? error.message : error),
@@ -624,6 +662,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   }, 5 * 60_000).unref();
 
   const handler = createHandler({
+    pushPublicKey: push.publicKey,
     store,
     key: process.env.BABYTIME_SYNC_KEY ?? "",
     mcpToken: process.env.BABYTIME_MCP_TOKEN ?? "",

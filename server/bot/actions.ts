@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { describeCare, planVaccinationRecord } from "../../src/domain/care-records.ts";
+import { localDateTime } from "../../src/domain/date.ts";
+import { validateEntry } from "../../src/domain/records.ts";
 import type { GrowthEntry, VaccinationRecord } from "../../src/types.ts";
 import type { BotStore } from "./store.ts";
 import type { BotAction, BotActionKind, BotActionStatus, BotCard, BotDataSnapshot, BotSyncResult } from "./types.ts";
@@ -68,7 +70,8 @@ export const MAX_CREATE_BATCH = 12;
 
 export function entrySummaryText(entry: GrowthEntry): string {
   const label = entry.care ? describeCare(entry.care).replace(/^已记录/, "") : entry.title;
-  return `${entry.capturedAt.slice(5, 16).replace("T", " ")} ${label}`.trim();
+  const time = entry.capturedAt ? entry.capturedAt.slice(5, 16).replace("T", " ") : "待补时间";
+  return `${time} ${label}`.trim();
 }
 
 export function planCreateAction(entry: GrowthEntry, requireConfirm: boolean): BotActionPlan {
@@ -117,6 +120,8 @@ function snapshots(raw: string | null): RecordSnapshot[] {
 
 const encode = (records: RecordSnapshot[]) => records.length ? JSON.stringify(records) : null;
 const key = (record: RecordSnapshot) => `${record.kind}:${record.payload.id}`;
+const summarize = (records: RecordSnapshot[]) => records
+  .flatMap(record => record.kind === "entry" ? [entrySummaryText(record.payload)] : []).join("；");
 
 function writeSnapshots(
   deps: BotWriteContext,
@@ -177,8 +182,6 @@ export function saveBotAction(
     after: plans.flatMap(({ after }) => after),
     requireConfirm: plans.some(({ requireConfirm }) => requireConfirm),
   };
-  const summarize = (records: RecordSnapshot[]) => records
-    .flatMap((record) => record.kind === "entry" ? [entrySummaryText(record.payload)] : []).join("；");
   const beforeSummary = summarize(plan.before);
   const afterSummary = summarize(plan.after);
   const applied = plan.requireConfirm ? undefined : applyAction(plan, context, context.now);
@@ -204,13 +207,16 @@ const invalidAction = (status: number, error: string): ActionFailure => ({ ok: f
 
 function resolveAction(
   actionId: string,
-  deps: BotWriteContext & { now?: Date },
+  deps: BotWriteContext & { now?: Date; times?: Record<string, string> },
   operation: "confirm" | "undo",
 ): ActionReply {
   try {
     return deps.botStore.transaction(() => {
       const action = deps.botStore.getAction(actionId);
       if (!action) return invalidAction(404, "找不到这个操作。");
+      if (!deps.loadData().profiles.some(profile => profile.id === action.babyId)) {
+        return invalidAction(409, "宝宝档案已变化，请同步后重新选择。");
+      }
       if (deps.botStore.getMessage(action.messageId)?.deletedMs != null) return invalidAction(409, "这条消息已删除，不能再处理关联操作。");
       const transition = BOT_ACTION_TRANSITIONS[operation];
       if (!canTransitionBotAction(action.status, operation)) {
@@ -224,9 +230,25 @@ function resolveAction(
         return invalidAction(400, "操作快照不完整。");
       }
       if (confirming) {
+        const times = deps.times ?? {};
+        if (Object.keys(times).length !== (action.timePrompts?.length ?? 0)) {
+          return invalidAction(400, "请逐条填写待补的发生时间。");
+        }
+        for (const record of after) {
+          if (record.kind !== "entry" || record.payload.capturedAt !== "") continue;
+          const time = times[record.payload.id];
+          if (!time || !/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(time) ||
+              localDateTime(new Date(time)) !== time || time > localDateTime(now)) {
+            return invalidAction(400, "请填写有效的发生时间，不能晚于现在。");
+          }
+          record.payload.capturedAt = time;
+          const error = validateEntry(record.payload);
+          if (error) return invalidAction(400, error);
+        }
         const applied = applyAction({ actionKind: action.actionKind, before, after, requireConfirm: false }, deps, now);
         const updated = deps.botStore.updateActionStatus(actionId, transition.to, {
           beforeJson: encode(before), afterJson: encode(applied.after),
+          correctedSummary: action.timePrompts ? summarize(applied.after) : undefined,
         })!;
         const cards = cardsFromSnapshots(applied.after);
         const confirmedContent =
@@ -280,7 +302,7 @@ function resolveAction(
   }
 }
 
-export function confirmBotAction(actionId: string, deps: BotWriteContext & { now?: Date }): ActionReply {
+export function confirmBotAction(actionId: string, deps: BotWriteContext & { now?: Date; times?: Record<string, string> }): ActionReply {
   return resolveAction(actionId, deps, "confirm");
 }
 

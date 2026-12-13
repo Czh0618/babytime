@@ -1,6 +1,30 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { deleteBotMemoryApi, fetchBotFeed, manageBotMessagesApi, markBotFeedRead, sendBotChat } from "../src/lib/bot-service.ts";
+import { classifyBotChatError, deleteBotMemoryApi, fetchBotFeed, getBotChatRecovery, manageBotMessagesApi, markBotFeedRead, sendBotChat } from "../src/lib/bot-service.ts";
+
+test("重新打开后提交同文时，交互入口先区分重试和新操作", async context => {
+  enableSync(context);
+  const client = await import("../src/lib/bot-service.ts");
+  const network = context.mock.method(globalThis, "fetch", async () => { throw new TypeError("响应丢失"); });
+  await assert.rejects(client.sendBotChat("a", "刚喂奶90毫升"));
+  const reloaded: typeof client = await import(new URL("../src/lib/bot-service.ts?recovered", import.meta.url).href);
+  await assert.rejects(reloaded.sendBotChat("a", "刚喂奶90毫升", { requireChoice: true }), /待核实/);
+  assert.equal(network.mock.callCount(), 1);
+});
+
+test("明确断网时没有发起新请求，本机可保存且不生成待核实凭证", async (context) => {
+  enableSync(context);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: false } });
+  context.after(() => {
+    if (previous) Object.defineProperty(globalThis, "navigator", previous);
+    else Reflect.deleteProperty(globalThis, "navigator");
+  });
+  const network = context.mock.method(globalThis, "fetch", async () => { throw new Error("不应联网"); });
+  await assert.rejects(sendBotChat("b1", "刚刚换了尿布"), (error) => classifyBotChatError(error) === "not_sent");
+  assert.equal(network.mock.callCount(), 0);
+  assert.equal(await getBotChatRecovery("b1", "刚刚换了尿布"), undefined);
+});
 
 function enableSync(t: TestContext, sessionStorage?: Pick<Storage, "getItem" | "setItem" | "removeItem">) {
   const settings = new Map([["babytime.sync", JSON.stringify({ enabled: true, key: "test-family-key" })]]);
@@ -8,6 +32,8 @@ function enableSync(t: TestContext, sessionStorage?: Pick<Storage, "getItem" | "
     window: { isSecureContext: true, sessionStorage },
     localStorage: {
       getItem: (key: string) => settings.get(key) ?? null,
+      setItem: (key: string, value: string) => { settings.set(key, value); },
+      removeItem: (key: string) => { settings.delete(key); },
     },
   };
   for (const [name, value] of Object.entries(globals)) {
@@ -20,6 +46,79 @@ function enableSync(t: TestContext, sessionStorage?: Pick<Storage, "getItem" | "
   }
   return settings;
 }
+
+test("未知请求在同文新操作后仍可恢复，离线与已删除回合不能当成未发送", async (t) => {
+  const settings = enableSync(t);
+  const client = await import("../src/lib/bot-service.ts");
+  const ids: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    ids.push(JSON.parse(String(init.body)).requestId);
+    if (ids.length === 1) return Response.json({ error: "服务异常" }, { status: 500 });
+    if (ids.length === 3) return Response.json({ error: "回合已删除" }, { status: 409 });
+    return Response.json({ syncNow: null });
+  });
+  const text = "刚喂了90毫升奶";
+  await assert.rejects(client.sendBotChat("b-recovery", text), (error) => client.classifyBotChatError(error) === "unknown");
+  assert.equal((await client.getBotChatRecovery("b-recovery", text))?.requestId, ids[0]);
+  assert.equal(await client.getBotChatRecovery("other", text), undefined);
+  await client.sendBotChat("b-recovery", text, { newOperation: true });
+  assert.notEqual(ids[1], ids[0]);
+  settings.set("babytime.sync", JSON.stringify({ enabled: false, key: "test-family-key" }));
+  await assert.rejects(client.sendBotChat("b-recovery", text), (error) => client.classifyBotChatError(error) === "unknown");
+  settings.set("babytime.sync", JSON.stringify({ enabled: true, key: "test-family-key" }));
+  await assert.rejects(client.sendBotChat("b-recovery", text), (error) => client.classifyBotChatError(error) === "unknown");
+  assert.equal(ids[2], ids[0]);
+  assert.equal((await client.getBotChatRecovery("b-recovery", text))?.requestId, ids[0]);
+  assert.doesNotMatch(JSON.stringify([...settings]), /刚喂了90毫升奶/);
+});
+
+test("明确未发送和首次确定拒绝可区分于超时和错误响应", async (t) => {
+  const settings = enableSync(t);
+  const client = await import("../src/lib/bot-service.ts");
+  settings.set("babytime.sync", JSON.stringify({ enabled: false, key: "test-family-key" }));
+  await assert.rejects(client.sendBotChat("b-not-sent", "刚喝了80毫升"), (error) => client.classifyBotChatError(error) === "not_sent");
+  settings.set("babytime.sync", JSON.stringify({ enabled: true, key: "test-family-key" }));
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: "不合法" }, { status: 400 }));
+  await assert.rejects(client.sendBotChat("b-rejected", "刚喝了80毫升"), (error) => client.classifyBotChatError(error) === "rejected");
+  assert.equal(await client.getBotChatRecovery("b-rejected", "刚喝了80毫升"), undefined);
+});
+
+test("多次同文操作均未知时可以分别选择原请求重试", async (t) => {
+  enableSync(t);
+  const client = await import("../src/lib/bot-service.ts");
+  const ids: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    ids.push(JSON.parse(String(init.body)).requestId);
+    if (ids.length <= 2) throw new TypeError("响应丢失");
+    return Response.json({ syncNow: null });
+  });
+  const text = "刚喝了110毫升奶";
+  await assert.rejects(client.sendBotChat("b-multiple", text));
+  await assert.rejects(client.sendBotChat("b-multiple", text, { newOperation: true }));
+  assert.deepEqual((await client.getBotChatRecoveries("b-multiple", text)).map((item) => item.requestId), ids);
+  await client.sendBotChat("b-multiple", text, { requestId: ids[1] });
+  assert.equal(ids[2], ids[1]);
+  assert.deepEqual((await client.getBotChatRecoveries("b-multiple", text)).map((item) => item.requestId), [ids[0]]);
+  await assert.rejects(client.sendBotChat("b-multiple", text, { requestId: "missing" }), /请求/);
+  assert.equal(ids.length, 3);
+});
+
+test("旧会话中的未决凭证在查询时迁移到持久存储", async (t) => {
+  const oldSession = new Map<string, string>();
+  const settings = enableSync(t, {
+    getItem: (key) => oldSession.get(key) ?? null,
+    setItem: (key, value) => { oldSession.set(key, value); },
+    removeItem: (key) => { oldSession.delete(key); },
+  });
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(["legacy-baby", "刚喝了90毫升奶"])));
+  const key = "babytime.bot.pending." + Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  oldSession.set(key, JSON.stringify({ requestId: "legacy-request", ts: 1 }));
+  const client = await import("../src/lib/bot-service.ts");
+  assert.equal((await client.getBotChatRecovery("legacy-baby", "刚喝了90毫升奶"))?.requestId, "legacy-request");
+  assert.equal(JSON.parse(settings.get(key)!).requestId, "legacy-request");
+  oldSession.clear();
+  assert.equal((await client.getBotChatRecovery("legacy-baby", "刚喝了90毫升奶"))?.requestId, "legacy-request");
+});
 
 test("家庭助手复用此设备的模型，API 密钥仅发给模型服务，暂停后按规则发送", async (t) => {
   const settings = enableSync(t);
@@ -86,8 +185,11 @@ test("云端对话使用 50 秒超时，包含接收响应正文的时间", asyn
   enableSync(t);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let signal: AbortSignal | undefined;
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => { markStarted = resolve; });
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     signal = init.signal ?? undefined;
+    markStarted();
     const body = new ReadableStream({
       start(controller) {
         signal?.addEventListener("abort", () => controller.error(signal?.reason), { once: true });
@@ -97,8 +199,8 @@ test("云端对话使用 50 秒超时，包含接收响应正文的时间", asyn
   });
 
   const request = sendBotChat("baby-timeout", "今天喂了几次奶");
-  const rejected = assert.rejects(request, /超时/);
-  await Promise.resolve();
+  const rejected = assert.rejects(request, (error) => error instanceof Error && /超时/.test(error.message) && classifyBotChatError(error) === "unknown");
+  await started;
   assert.ok(signal);
 
   t.mock.timers.tick(49_999);
@@ -106,6 +208,7 @@ test("云端对话使用 50 秒超时，包含接收响应正文的时间", asyn
   t.mock.timers.tick(1);
   assert.equal(signal.aborted, true);
   await rejected;
+  assert.ok(await getBotChatRecovery("baby-timeout", "今天喂了几次奶"));
 });
 
 test("同一个标签页刷新后可重试未知结果，浏览器只暂存摘要和请求标识", async (t) => {

@@ -146,6 +146,23 @@ test("计划语句保留为备注，不生成已经发生的照护事件", () =>
   }
 });
 
+test("多个计划保留各自意图，问句保留原始标点", () => {
+  const plans = parseVoiceTranscript("待会喂奶，稍后换尿布", now);
+  assert.deepEqual(plans.map((draft) => draft.kind), ["note", "note"]);
+  assert.deepEqual(plans.map((draft) => draft.sourceText), ["待会喂奶", "稍后换尿布"]);
+  assert.equal(parseVoiceTranscript("宝宝睡着了吗？", now)[0]!.sourceText, "宝宝睡着了吗？");
+});
+
+test("测量数值只归属对应指标且不猜缺失或错误的单位", () => {
+  const head = parseVoiceTranscript("头围 40 厘米", now)[0]!;
+  assert.equal(head.headCm, 40);
+  assert.equal(head.heightCm, undefined);
+  const mixed = parseVoiceTranscript("身高 65 厘米，头围 40 厘米", now)[0]!;
+  assert.deepEqual([mixed.heightCm, mixed.headCm, mixed.weightKg], [65, 40, undefined]);
+  for (const text of ["体重 7.2", "身长 65", "体重 7.2 厘米", "身高 65 公斤"])
+    assert.ok(validateVoiceDraft(parseVoiceTranscript(text, now)[0]!), text);
+});
+
 test("P1.2 配方奶：方式、奶量与下午时刻", () => {
   const [draft] = parseVoiceTranscript("下午两点喝了90毫升配方奶", now);
   assert.equal(draft!.kind, "feeding");

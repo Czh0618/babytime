@@ -287,6 +287,19 @@ ${ACME_LOCATION}
 ${SECURITY_HEADERS}
     }
 
+    location = /BabyTime.shortcut {
+        default_type application/octet-stream;
+        add_header Cache-Control "no-cache";
+${SECURITY_HEADERS}
+        try_files \$uri =404;
+    }
+
+    location = /push-sw.js {
+        add_header Cache-Control "no-cache";
+${SECURITY_HEADERS}
+        try_files \$uri =404;
+    }
+
     location /assets/ {
         add_header Cache-Control "public, max-age=31536000, immutable";
 ${SECURITY_HEADERS}
@@ -333,6 +346,19 @@ ${SYNC_LOCATION}
     location = /index.html {
         add_header Cache-Control "no-cache";
 ${SECURITY_HEADERS}
+    }
+
+    location = /BabyTime.shortcut {
+        default_type application/octet-stream;
+        add_header Cache-Control "no-cache";
+${SECURITY_HEADERS}
+        try_files \$uri =404;
+    }
+
+    location = /push-sw.js {
+        add_header Cache-Control "no-cache";
+${SECURITY_HEADERS}
+        try_files \$uri =404;
     }
 
     location /assets/ {

@@ -160,6 +160,12 @@ test("首页输入分流：提问、记录、修改、说不清各走各的", ()
     assert.equal(kind(text), "unclear", text);
 });
 
+test("首页不将计划、衣服和剩余奶量识别为已发生的照护", () => {
+  for (const text of ["换了衣服", "奶瓶里还有 90 毫升", "冲了 120 毫升奶", "待会喂奶，稍后换尿布"])
+    assert.equal(classifyHomeInput(text, now).kind, "unclear", text);
+  assert.equal(classifyHomeInput("宝宝睡着了吗？", now).kind, "ask");
+});
+
 test("parseAgentReply：ref 与 stat 开头的行是卡片，其余是文字，最多 6 张", () => {
   const reply = parseAgentReply([
     "[r2] 11-25 16:07 | 喂奶 90 ml",

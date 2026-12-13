@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { nextFeedingReference } from "../src/domain/feeding.ts";
+import { answerLocally } from "../src/domain/agent-local.ts";
 import type { GrowthEntry } from "../src/types.ts";
 import type { CareObservation } from "../src/domain/care-types.ts";
 
@@ -22,6 +23,19 @@ function feeding(
 }
 
 const at = (iso: string) => new Date(iso);
+
+test("辅食、吸奶和未来记录不影响喂奶参考及本机上次喂奶", () => {
+  const entries = ["06:00", "09:00", "12:00", "15:00"].map((time) => feeding(`2026-11-07T${time}`));
+  entries.push(
+    feeding("2026-11-07T16:00", { kind: "feeding", feedingMethod: "solid", sourceText: "辅食" }),
+    feeding("2026-11-07T17:00", { kind: "feeding", feedingMethod: "pump", sourceText: "吸奶" }),
+    feeding("2026-11-07T20:00"),
+    feeding("invalid"),
+  );
+  const now = at("2026-11-07T18:30");
+  assert.deepEqual(nextFeedingReference(entries, now), { time: "18:00", sampleSize: 3, passed: true });
+  assert.match(answerLocally("上次喂奶几点", entries, now)!.text, /15:00/);
+});
 
 test("按最近几次间隔的中位数给出参考时间", () => {
   const entries = [

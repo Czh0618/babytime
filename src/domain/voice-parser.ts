@@ -169,7 +169,8 @@ function splitClauses(text: string): string[] {
       /(奶|尿布|尿不湿|便便|睡着了?|入睡)\s*(?=(?:(?:今天早上|今早|昨天晚上|昨晚|今天|昨天|前天)?(?:凌晨|早上|上午|中午|下午|傍晚|晚上)?[0-9零〇一二两三四五六七八九十百]+\s*(?:点|时)))/g,
       "$1，",
     )
-    .split(/[，,。；;！!？?\n]+/)
+    .replace(/([？?])(?=\s*[^，,。；;！!？?\n])/g, "$1，")
+    .split(/[，,。；;！!\n]+/)
     .map((item) => item.trim())
     .filter(Boolean);
 }
@@ -207,7 +208,7 @@ function kindFor(text: string): CareKind {
     return "feeding";
   if (/(?:睡着|入睡|睡了|睡的|醒(?:来|了|的)?|午睡|小睡)/.test(text))
     return "sleep";
-  if (/(?:换|尿布|尿不湿|拉臭臭|便便)/.test(text)) return "diaper";
+  if (/(?:尿布|尿不湿|拉臭臭|便便)/.test(text)) return "diaper";
   return "note";
 }
 
@@ -329,16 +330,13 @@ function parseMedicine(clause: string): { medicineName?: string; dose?: string }
 /** 生长测量：体重、身高、头围都只认明确的数字与单位。 */
 function parseMeasurement(clause: string): CareFields {
   const fields: CareFields = {};
-  const weight =
-    clause.match(/(?:体重)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:公斤|kg|千克)/i)?.[1] ??
-    clause.match(/体重\s*(?:是|有)?\s*([0-9]+(?:\.[0-9]+)?)/)?.[1];
-  if (weight) fields.weightKg = roundMeasure(Number(weight));
-  const height =
-    clause.match(/(?:身高|身长)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:厘米|cm|公分)/i)?.[1] ??
-    clause.match(/(?:身高|身长)\s*(?:是|有)?\s*([0-9]+(?:\.[0-9]+)?)/)?.[1];
-  if (height) fields.heightCm = roundMeasure(Number(height));
-  const head = clause.match(/头围\s*(?:是|有)?\s*([0-9]+(?:\.[0-9]+)?)/)?.[1];
-  if (head) fields.headCm = roundMeasure(Number(head));
+  const pattern = /(体重|身高|身长|头围)\s*(?:是|有)?\s*([0-9]+(?:\.[0-9]+)?)\s*(公斤|千克|kg|厘米|公分|cm)?/gi;
+  for (const match of clause.matchAll(pattern)) {
+    const [, metric, value, unit] = match;
+    if (metric === "体重" && /^(?:公斤|千克|kg)$/i.test(unit ?? "")) fields.weightKg = roundMeasure(Number(value));
+    if ((metric === "身高" || metric === "身长") && /^(?:厘米|公分|cm)$/i.test(unit ?? "")) fields.heightCm = roundMeasure(Number(value));
+    if (metric === "头围" && /^(?:厘米|公分|cm)$/i.test(unit ?? "")) fields.headCm = roundMeasure(Number(value));
+  }
   return fields;
 }
 
@@ -368,14 +366,14 @@ function parseClause(
   let parsedTime = parseTime(clause, now, inheritedPeriod);
   if (
     kind !== "note" &&
-    /(?:今天早上|今早|昨天晚上|昨晚|今天|昨天|前天)/.test(clause) &&
+    /(?:今天早上|今早|昨天晚上|昨晚|今天|昨天|前天|凌晨|早上|上午|中午|下午|傍晚|晚上|夜里|昨夜|上周|上星期)/.test(clause) &&
     !TIME_PATTERN.test(clause) &&
     !RELATIVE_PATTERN.test(clause)
   ) {
     parsedTime = {
       value: "",
       ambiguous: true,
-      hint: clause.match(/今天早上|今早|昨天晚上|昨晚|今天|昨天|前天/)?.[0],
+      hint: clause.match(/今天早上|今早|昨天晚上|昨晚|今天|昨天|前天|凌晨|早上|上午|中午|下午|傍晚|晚上|夜里|昨夜|上周|上星期/)?.[0],
     };
   }
   const durationMinutes =
@@ -536,8 +534,8 @@ export function parseVoiceTranscript(
     result.push(draft);
   }
   if (!result.length) return [];
-  if (result.length > 1 && result.every((draft) => draft.kind === "note")) {
-    return [parseClause(source, now, inheritedPeriod)];
+  if (result.length > 1 && result.every((draft) => draft.kind === "note" && !isPlanned(draft.sourceText))) {
+    return [parseNoteClause(source, now)];
   }
   return result;
 }

@@ -3,6 +3,7 @@ import type { AgentCard } from "./agent.ts";
 import type { AgentRef } from "./agent-tools.ts";
 import { describeCare } from "./care-records.ts";
 import { localDate } from "./date.ts";
+import { milkFeeds } from "./feeding.ts";
 import { deriveSleepSegments, formatMinutes, ongoingSleep } from "./sleep.ts";
 import { aggregateByDay } from "./stats.ts";
 
@@ -49,9 +50,7 @@ export function answerLocally(
       : { text: `还没有${label}记录。`, cards: [] };
 
   if (PATTERNS.lastFeeding.test(text))
-    // 与经典模式「距上次喂奶」同一口径：辅食和吸奶不算。
-    return last("喂奶", latest(({ care }) =>
-      care?.kind === "feeding" && care.feedingMethod !== "solid" && care.feedingMethod !== "pump"));
+    return last("喂奶", milkFeeds(entries, now).at(-1));
   if (PATTERNS.lastDiaper.test(text))
     return last("换尿布", latest(({ care }) => care?.kind === "diaper"));
   if (PATTERNS.sleeping.test(text)) {

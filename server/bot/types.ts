@@ -57,12 +57,15 @@ export interface BotAction {
   afterJson: string | null;
   beforeSummary?: string;
   afterSummary?: string;
+  timePrompts?: Array<{ id: string; hint: string }>;
   summary: string;
   createdMs: number;
   resolvedMs: number | null;
 }
 
 export interface BotMessage {
+  processedMs?: number;
+  reportChanged?: boolean;
   id: string;
   babyId: string;
   role: BotRole;

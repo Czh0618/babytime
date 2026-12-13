@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import {
   Clapperboard,
   HardDrive,
@@ -28,6 +28,9 @@ import { refreshMediaSyncState } from "./lib/media-sync";
 import BackupReminder from "./components/BackupReminder.vue";
 import QuickLogCard from "./components/QuickLogCard.vue";
 import AgentHome from "./components/AgentHome.vue";
+import ReminderInbox from "./components/ReminderInbox.vue";
+import ObservationInbox from "./components/ObservationInbox.vue";
+import { careReminderState } from "./domain/timer";
 import { homeMode, setHomeMode } from "./lib/home-mode";
 import { LEGACY_PROFILE_ID } from "./domain/profiles";
 import type { EditProposal } from "./domain/agent-edit";
@@ -104,6 +107,7 @@ import type {
 } from "./types";
 
 type Overlay =
+  | { kind: "reminders" }
   | { kind: "import" }
   | { kind: "voice"; text?: string }
   | { kind: "batchEdit"; ids: string[] }
@@ -262,6 +266,12 @@ function navigate(destination: Tab) {
   tab.value = destination;
 }
 function consumeQuickLink() {
+  if (location.hash === "#bot" && !loading.value && !busy.value) {
+    history.replaceState(history.state, "", "#time");
+    tab.value = "time";
+    overlay.value = { kind: "reminders" };
+    return;
+  }
   const action = resolveQuickLink(location.hash, !loading.value && !storageError.value && !busy.value);
   if (!action) return;
   history.replaceState(history.state, "", action.nextHash);
@@ -270,12 +280,12 @@ function consumeQuickLink() {
 }
 function onHashChange() {
   tab.value = currentTab();
-  consumeQuickLink();
   visitOpen.value = false;
   if (!busy.value) {
     overlay.value = null;
     formError.value = "";
   }
+  consumeQuickLink();
 }
 function openImport() {
   importErrors.value = [];
@@ -301,6 +311,14 @@ const currentTimer = computed(
       (timer) => babyOfTimer(timer) === activeProfile.value.id,
     ) ?? null,
 );
+
+const reminders = computed(() => careReminderState(currentTimer.value, entries.value, syncState.value, contextNow.value));
+
+async function reviewTimer() {
+  setHomeMode("classic");
+  await nextTick();
+  document.querySelector(".timer-running")?.scrollIntoView({ block: "center" });
+}
 
 function putTimer(next: ActiveTimer) {
   const babyId = babyOfTimer(next);
@@ -1044,6 +1062,27 @@ onBeforeUnmount(() => {
               <button type="button" :aria-pressed="homeMode === 'agent'" @click="setHomeMode('agent')">助手</button>
               <button type="button" :aria-pressed="homeMode === 'classic'" @click="setHomeMode('classic')">经典</button>
             </div>
+            <div v-if="reminders.feeding || reminders.sleep" class="care-checks">
+              <div v-if="reminders.feeding">
+                <span>本机亲喂计时从 {{ reminders.feeding.startedAt.replace("T", " ") }} 开始，尚未结束。</span>
+                <button type="button" class="button button-secondary" @click="reviewTimer">核对计时</button>
+              </div>
+              <div v-if="reminders.sleep">
+                <template v-if="reminders.needsSync">
+                  <span>有一条睡眠未结束，请先同步家人的记录。</span>
+                  <button class="button button-secondary" type="button" :disabled="syncState.running"
+                    @click="syncState.enabled ? syncNow(true) : overlay = { kind: 'syncSettings' }">
+                    {{ syncState.enabled ? "立即同步" : "同步设置" }}
+                  </button>
+                </template>
+                <template v-else>
+                  <span>{{ reminders.sleep.capturedAt.replace("T", " ") }} 的睡眠还没有结束时间。</span>
+                  <button type="button" class="button button-secondary" @click="overlay = { kind: 'detail', id: reminders.sleep.id }">核对睡眠</button>
+                </template>
+              </div>
+            </div>
+            <ObservationInbox v-if="syncState.enabled && activeProfile.id" :key="activeProfile.id"
+              :baby-id="activeProfile.id" :profiles="profiles" :entries="workspace.entries" :sync="() => syncNow(false)" />
             <template v-if="homeMode === 'classic'">
               <QuickLogCard
                 :key="activeProfile.id"
@@ -1191,6 +1230,7 @@ onBeforeUnmount(() => {
         />
       </template>
     </main>
+    <ReminderInbox v-if="overlay?.kind === 'reminders'" :profiles="profiles" :enabled="syncState.enabled" @close="overlay = null" />
     <VisitSummary
       v-if="visitOpen"
       :baby-name="activeProfile.name"

@@ -96,6 +96,13 @@ test("快记「醒来」补成的时长记录，结束时刻同样算一次夜�
   assert.equal(summary.longestSleepMinutes, 240); // 22:00→02:00
 });
 
+test("时长结束与独立醒来同刻仅算一次，并按宝宝隔离", () => {
+  const duration = { ...sleepEntry("2026-11-07T01:00", "asleep"), babyId: "a", care: { kind: "sleep" as const, durationMinutes: 60, sourceText: "睡" } };
+  const entries = [duration, { ...sleepEntry("2026-11-07T02:00", "awake"), babyId: "a" }, { ...sleepEntry("2026-11-07T02:00", "awake"), babyId: "b" }];
+  const summary = nightSummary(entries, deriveSleepSegments(entries), new Date(2026, 10, 7, 12));
+  assert.equal(summary.wakeCount, 2);
+});
+
 // WCAG 2.1 相对亮度与对比度，用于验证深浅两套主题的主要文字色。
 function luminance(hex: string): number {
   const channels = hex

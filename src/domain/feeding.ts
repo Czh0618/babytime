@@ -30,23 +30,21 @@ function clock(date: Date): string {
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
+export function milkFeeds(entries: GrowthEntry[], now: Date): GrowthEntry[] {
+  return entries.filter((entry) => {
+    const time = Date.parse(entry.capturedAt);
+    return entry.care?.kind === "feeding" && entry.care.feedingMethod !== "pump" &&
+      entry.care.feedingMethod !== "solid" && Number.isFinite(time) && time <= now.getTime();
+  }).sort((a, b) => Date.parse(a.capturedAt) - Date.parse(b.capturedAt));
+}
+
 export function nextFeedingReference(
   entries: GrowthEntry[],
   now = new Date(),
   maxSamples = 5,
 ): NextFeedingReference | null {
   const nowMs = now.getTime();
-  const times = entries
-    .filter(
-      (entry) =>
-        entry.care?.kind === "feeding" &&
-        // 吸奶不等于喂宝宝，不能拿来做喂奶间隔。
-        entry.care.feedingMethod !== "pump" &&
-        Boolean(entry.capturedAt),
-    )
-    .map((entry) => Date.parse(entry.capturedAt))
-    .filter((value) => Number.isFinite(value) && value <= nowMs)
-    .sort((a, b) => a - b);
+  const times = milkFeeds(entries, now).map((entry) => Date.parse(entry.capturedAt));
   if (times.length < 2) return null;
 
   const intervals: number[] = [];

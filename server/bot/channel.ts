@@ -27,3 +27,12 @@ export class InAppChannelAdapter implements BotChannelAdapter {
 
   async sendProactive(): Promise<void> {}
 }
+
+export async function dispatchWebPush(
+  delivery: ReturnType<typeof import("./delivery.ts").openDeliveryStore>,
+  push: ReturnType<typeof import("./push.ts").createWebPush>,
+  limit?: number,
+): Promise<number> {
+  if (!push.enabled) return 0;
+  return delivery.dispatch((item) => push.send(item.subscription), limit);
+}

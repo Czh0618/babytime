@@ -1,5 +1,6 @@
 import { localDateTime } from "./date.ts";
 import type { VoiceDraft } from "./care-types.ts";
+import type { GrowthEntry } from "../types.ts";
 
 /**
  * 亲喂左右两侧计时：只做确定性的时间换算，不含界面与存储。
@@ -21,6 +22,31 @@ export interface ActiveTimer {
   status?: TimerStatus;
   pausedSegmentSeconds?: number;
   accumulated?: { left: number; right: number };
+}
+
+export function careReminderState(
+  timer: ActiveTimer | null,
+  entries: GrowthEntry[],
+  sync: { configured: boolean; enabled: boolean; running: boolean; error: string; lastAt: string },
+  now = new Date(),
+): { feeding: ActiveTimer | null; sleep: GrowthEntry | null; needsSync: boolean } {
+  const nowMs = now.getTime();
+  const feeding = timer && nowMs - Date.parse(timer.startedAt) >= 60 * 60_000 ? timer : null;
+  let latest: GrowthEntry | null = null;
+  let latestMs = -Infinity;
+  for (const entry of entries) {
+    if (entry.care?.kind !== "sleep") continue;
+    const capturedMs = Date.parse(entry.capturedAt);
+    if (!Number.isFinite(capturedMs) || capturedMs > nowMs || capturedMs < latestMs) continue;
+    latest = entry;
+    latestMs = capturedMs;
+  }
+  const sleep = latest && latest.care?.sleepState !== "awake" && !(latest.care?.durationMinutes && latest.care.durationMinutes > 0) && nowMs - latestMs >= 3 * 60 * 60_000 ? latest : null;
+  const syncMs = Date.parse(sync.lastAt);
+  const needsSync = Boolean(sleep && sync.configured && (
+    !sync.enabled || sync.running || Boolean(sync.error) || !Number.isFinite(syncMs) || syncMs > nowMs || nowMs - syncMs > 15 * 60_000
+  ));
+  return { feeding, sleep, needsSync };
 }
 
 const TIMER_SIDES: readonly TimerSide[] = ["left", "right"];

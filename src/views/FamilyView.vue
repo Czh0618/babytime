@@ -20,6 +20,7 @@ import { dayAge, localDate } from "../domain/date";
 import { validateProfile } from "../domain/profile";
 import { aiStatus } from "../lib/ai-service";
 import { syncState } from "../lib/sync-service";
+import ObservationDevices from "../components/ObservationDevices.vue";
 import { mediaSyncState } from "../lib/media-sync";
 import { describePersistence, persistenceStatus } from "../lib/persistence";
 import { isIOS, isStandalone, migrationCopy } from "../domain/pwa";
@@ -458,6 +459,7 @@ function clearData() {
       </div>
     </section>
 
+    <ObservationDevices v-if="syncState.enabled && baby.id" :baby-id="baby.id" :profiles="profiles" />
     <section class="shortcut-help">
       <h2 class="section-heading">主屏幕一步记录</h2>
       <p class="muted">iOS 可在「快捷指令」添加「打开 URL」，填入本站地址加 #quick=feeding（喂奶）、#quick=diaper（尿布）、#quick=asleep（睡着）或 #quick=awake（醒来），再添加到主屏幕。打开即记录，可在今天页撤销或修改。</p>
