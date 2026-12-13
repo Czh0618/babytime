@@ -9,21 +9,21 @@ function action(identifier: string, parameters: Record<string, unknown>) {
   return { WFWorkflowActionIdentifier: `is.workflow.actions.${identifier}`, WFWorkflowActionParameters: parameters };
 }
 
-const output = (OutputUUID: string) => ({ Type: "ActionOutput", OutputUUID });
-const input = (uuid: string) => ({ WFSerializationType: "WFTextTokenAttachment", Value: output(uuid) });
+const output = (OutputUUID: string, OutputName: string) => ({ Type: "ActionOutput", OutputUUID, OutputName });
+const input = (uuid: string, name: string) => ({ WFSerializationType: "WFTextTokenAttachment", Value: output(uuid, name) });
 const variable = (reference: Record<string, string>) => ({
   WFSerializationType: "WFTextTokenString",
   Value: { string: "\uFFFC", attachmentsByRange: { "{0, 1}": reference } },
 });
 
-function dictionary(values: Record<string, string>) {
+function dictionary(values: Record<string, readonly [string, string]>) {
   return {
     WFSerializationType: "WFDictionaryFieldValue",
     Value: {
-      WFDictionaryFieldValueItems: Object.entries(values).map(([name, uuid]) => ({
+      WFDictionaryFieldValueItems: Object.entries(values).map(([name, [uuid, outputName]]) => ({
         WFItemType: 0,
         WFKey: { WFSerializationType: "WFTextTokenString", Value: { string: name } },
-        WFValue: variable(output(uuid)),
+        WFValue: variable(output(uuid, outputName)),
       })),
     },
   };
@@ -37,7 +37,8 @@ export function buildShortcut() {
   const timestamp = "CC8E167A-B3AA-4CA2-B4BF-C88A185B320A";
   const signal = "321A47E2-7267-4A07-BFF5-42EED980C677";
   const setting = (key: string, uuid: string) => action("getvalueforkey", {
-    WFInput: input(settings), WFDictionaryKey: key, WFGetDictionaryValueType: "Value", UUID: uuid,
+    WFInput: input(settings, "settings"), WFDictionaryKey: key, WFGetDictionaryValueType: "Value",
+    UUID: uuid, CustomOutputName: key,
   });
   return {
     WFWorkflowName: "BabyTime",
@@ -53,23 +54,23 @@ export function buildShortcut() {
       Text: "粘贴 BabyTime 为这台设备复制的安装配置。请勿分享配置后的快捷指令。", DefaultValue: "",
     }],
     WFWorkflowActions: [
-      action("gettext", { WFTextActionText: "", UUID: config }),
-      action("detect.dictionary", { WFInput: input(config), UUID: settings }),
+      action("gettext", { WFTextActionText: "", UUID: config, CustomOutputName: "config" }),
+      action("detect.dictionary", { WFInput: input(config, "config"), UUID: settings, CustomOutputName: "settings" }),
       setting("url", url),
       setting("authorization", auth),
       action("format.date", {
         WFDate: variable({ Type: "CurrentDate" }), WFDateFormatStyle: "Custom",
-        WFDateFormat: "yyyy-MM-dd'T'HH:mm:ss.SSSXXX", WFTimeFormatStyle: "None", UUID: timestamp,
+        WFDateFormat: "yyyy-MM-dd'T'HH:mm:ss.SSSXXX", WFTimeFormatStyle: "None", UUID: timestamp, CustomOutputName: "timestamp",
       }),
       action("text.match", {
         text: variable({ Type: "ExtensionInput" }), WFMatchTextPattern: "^(?:cry|test-[0-9a-fA-F-]{36})$",
-        WFMatchTextCaseSensitive: true, UUID: signal,
+        WFMatchTextCaseSensitive: true, UUID: signal, CustomOutputName: "signal",
       }),
       action("downloadurl", {
-        WFURL: variable(output(url)), WFHTTPMethod: "POST", WFHTTPBodyType: "JSON",
+        WFURL: variable(output(url, "url")), WFHTTPMethod: "POST", WFHTTPBodyType: "JSON",
         ShowHeaders: true,
-        WFHTTPHeaders: dictionary({ Authorization: auth }),
-        WFJSONValues: dictionary({ signal, occurredAt: timestamp }),
+        WFHTTPHeaders: dictionary({ Authorization: [auth, "authorization"] }),
+        WFJSONValues: dictionary({ signal: [signal, "signal"], occurredAt: [timestamp, "timestamp"] }),
       }),
     ],
   };

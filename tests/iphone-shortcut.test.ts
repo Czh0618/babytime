@@ -23,6 +23,27 @@ test("通用快捷指令通过一个导入问题读取配置，只发送受限�
   assert.match(JSON.stringify(parameters.WFJSONValues), /signal/);
   assert.doesNotMatch(JSON.stringify(parameters), /ExtensionInput/);
   assert.doesNotMatch(JSON.stringify(flow), /https?:\/\/|clipboard|recordaudio|babytime\.sync/i);
+  const outputs = new Map(
+    actions
+      .filter(item => typeof item.WFWorkflowActionParameters.UUID === "string")
+      .map(item => [item.WFWorkflowActionParameters.UUID as string, item.WFWorkflowActionParameters.CustomOutputName]),
+  );
+  const refs: Array<{ OutputUUID?: unknown; OutputName?: unknown }> = [];
+  const walk = (node: unknown) => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    const record = node as Record<string, unknown>;
+    if (record.Type === "ActionOutput") refs.push(record);
+    Object.values(record).forEach(walk);
+  };
+  walk(actions);
+  assert.ok(refs.length >= 6);
+  for (const ref of refs) {
+    assert.equal(typeof ref.OutputUUID, "string");
+    assert.equal(typeof ref.OutputName, "string");
+    assert.ok((ref.OutputName as string).length > 0);
+    assert.equal(outputs.get(ref.OutputUUID as string), ref.OutputName);
+  }
 });
 
 test("导入配置只含设备专用授权，测试跳转不含令牌，非 HTTPS 站点拒绝安装", () => {
