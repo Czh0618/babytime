@@ -555,6 +555,7 @@ export function createHandler({
     clock,
     readJsonBody: req => readJsonBody(req, 8192),
     send,
+    secretKey: key,
   });
   let nextCleanup = 0;
   const pushBotRecords: BotPushFn = (records) => store.push({ deviceId: "babytime-bot", records });

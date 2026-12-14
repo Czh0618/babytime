@@ -191,3 +191,88 @@ test("缺省信号仅测试连接，同一测试回执重放不刷新状态", as
     assert.equal(h.store.db.prepare("select count(*) as n from observation_events").get()?.n, 0);
   } finally { await h.close(); }
 });
+
+test("设备与 iPhone 凭证加密保存，支持按需查看、轮换与明确错误提示", async () => {
+  const h = await observationHarness();
+  try {
+    const { device, token: deviceToken } = await h.pair();
+    const rawDevices = JSON.stringify(h.store.db.prepare("select * from observation_devices").all());
+    assert.equal(rawDevices.includes(deviceToken), false);
+    const viewed = await h.call(`/sync/observations/devices/${device.id}/credential`);
+    assert.equal(viewed.status, 200);
+    assert.equal(viewed.body.token, deviceToken);
+    assert.equal((await h.call(`/sync/observations/devices/${device.id}/credential`, "GET", undefined, deviceToken)).status, 401);
+
+    const wrongEndpoint = await send(h, deviceToken);
+    assert.equal(wrongEndpoint.status, 401);
+    assert.match(wrongEndpoint.body.error, /通用设备凭证/);
+
+    const emptyIphone = await h.call(`/sync/observations/devices/${device.id}/iphone`);
+    assert.equal(emptyIphone.status, 200);
+    assert.equal(emptyIphone.body.token, null);
+
+    const issued = await issue(h, device.id);
+    const pendingView = await h.call(`/sync/observations/devices/${device.id}/iphone`);
+    assert.equal(pendingView.status, 200);
+    assert.equal(pendingView.body.token, issued.body.token);
+    assert.equal(pendingView.body.activated, false);
+    assert.ok(pendingView.body.expiresAt);
+
+    h.advance(15 * 60_000);
+    const expiredSend = await send(h, issued.body.token);
+    assert.equal(expiredSend.status, 401);
+    assert.match(expiredSend.body.error, /已过期/);
+    assert.equal((await h.call(`/sync/observations/devices/${device.id}/iphone`)).body.token, null);
+
+    const fresh = await issue(h, device.id);
+    assert.equal((await send(h, fresh.body.token)).status, 200);
+    const activeView = await h.call(`/sync/observations/devices/${device.id}/iphone`);
+    assert.equal(activeView.status, 200);
+    assert.equal(activeView.body.token, fresh.body.token);
+    assert.equal(activeView.body.activated, true);
+    assert.equal(activeView.body.expiresAt, null);
+
+    const rotated = await h.call(`/sync/observations/devices/${device.id}/credential/rotate`, "POST", {});
+    assert.equal(rotated.status, 200);
+    assert.notEqual(rotated.body.token, deviceToken);
+    assert.equal((await h.call("/sync/observations", "POST", h.event("old"), deviceToken)).status, 401);
+    assert.equal((await h.call("/sync/observations", "POST", h.event("new"), rotated.body.token)).status, 201);
+    assert.equal((await h.call(`/sync/observations/devices/${device.id}/credential`)).body.token, rotated.body.token);
+    assert.equal((await send(h, fresh.body.token)).status, 200);
+  } finally { await h.close(); }
+});
+
+test("仅允许删除已撤销设备，清理设备与关联观察但保留已确认照护记录", async () => {
+  const h = await observationHarness();
+  try {
+    h.store.push({
+      deviceId: "family",
+      records: [{
+        kind: "entry", id: "sleep-1",
+        payload: { id: "sleep-1", babyId: "baby-a", title: "睡着", note: "", capturedAt: "2026-12-12T10:00", tag: "", milestone: false, favorite: false, care: { kind: "sleep", sleepState: "asleep" } },
+      }],
+    });
+    const { device } = await h.pair();
+    const iphone = await issue(h, device.id);
+    assert.equal((await send(h, iphone.body.token, "cry")).status, 201);
+    const [candidate] = (await h.call("/sync/observations/candidates")).body.candidates;
+    assert.equal((await h.call(`/sync/observations/candidates/${candidate.id}/resolve`, "POST", {
+      version: candidate.version, operationId: "accept-1", decision: "accept",
+      babyId: "baby-a", capturedAt: "2026-12-12T19:59", care: { kind: "sleep", sleepState: "awake" },
+    })).status, 200);
+
+    assert.equal((await h.call(`/sync/observations/devices/${device.id}`, "DELETE")).status, 409);
+    assert.equal((await h.call(`/sync/observations/devices/${device.id}`, "PATCH", { status: "revoked" })).status, 200);
+    assert.equal((await h.call(`/sync/observations/devices/${device.id}/credential`)).status, 409);
+
+    const deleted = await h.call(`/sync/observations/devices/${device.id}`, "DELETE");
+    assert.equal(deleted.status, 200);
+    assert.equal(deleted.body.deleted, true);
+    assert.equal((await h.call("/sync/observations/devices")).body.devices.length, 0);
+    assert.equal((await h.call("/sync/observations/status")).body.devices.length, 0);
+    assert.equal((await h.call("/sync/observations/candidates")).body.candidates.length, 0);
+    assert.equal(h.store.db.prepare("select count(*) as n from observation_events").get()?.n, 0);
+    const saved = h.store.botData().entries.find((item) => item.id === "sleep-1");
+    assert.equal(saved?.care?.durationMinutes, 599);
+  } finally { await h.close(); }
+});

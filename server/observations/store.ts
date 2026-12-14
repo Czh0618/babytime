@@ -16,7 +16,7 @@ export function validCalendarTime(value: string): boolean {
 export function openObservationStore(db: DatabaseSync) {
   db.exec(`
     create table if not exists observation_devices (
-      id text primary key, name text not null, token_hash text not null unique,
+      id text primary key, name text not null, token_hash text not null unique, token_enc text,
       baby_id text, room text, binding_version integer not null, status text not null,
       heartbeat_interval_ms integer, last_heartbeat_at text, last_event_at text, clock_skew_ms integer
     );
@@ -34,7 +34,7 @@ export function openObservationStore(db: DatabaseSync) {
       candidate_id text not null, event_id text not null unique, primary key(candidate_id, event_id)
     );
     create table if not exists observation_iphone_credentials (
-      token_hash text primary key, device_id text not null, binding_version integer not null,
+      token_hash text primary key, token_enc text, device_id text not null, binding_version integer not null,
       time_zone text not null, expires_at integer not null, activated integer not null default 0
     );
     create index if not exists observation_iphone_device on observation_iphone_credentials(device_id, activated);
@@ -71,6 +71,10 @@ export function openObservationStore(db: DatabaseSync) {
       operation_id text primary key, request_hash text not null, response text not null
     );
   `);
+  for (const table of ["observation_devices", "observation_iphone_credentials"]) {
+    const columns = new Set((db.prepare(`pragma table_info(${table})`).all() as Row[]).map((col) => col.name));
+    if (!columns.has("token_enc")) db.exec(`alter table ${table} add column token_enc text`);
+  }
   function transaction<T>(fn: () => T): T {
     db.exec("savepoint observation_write");
     try { const result = fn(); db.exec("release observation_write"); return result; }

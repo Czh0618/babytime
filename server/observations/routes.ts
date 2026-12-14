@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
 import type { BotPushFn } from "../bot/actions.ts";
 import type { BotDataSnapshot } from "../bot/types.ts";
-import { authenticateDevice, createDevice, getDevice, getDeviceRow, ObservationError, profileExists, tokenHash, updateDevice } from "./devices.ts";
+import { authenticateDevice, createDevice, decryptToken, deleteDevice, encryptToken, getDevice, getDeviceRow, ObservationError, profileExists, rotateDeviceCredential, tokenHash, updateDevice } from "./devices.ts";
 import { digest, listCandidates, resolveCandidate, regroupPendingSounds } from "./candidates.ts";
 import { openObservationStore, validCalendarTime, type Row } from "./store.ts";
 
@@ -14,6 +14,7 @@ export interface ObservationRouterDeps {
   clock: () => number;
   readJsonBody: (req: IncomingMessage) => Promise<{ status?: number; error?: string; body?: Record<string, unknown> }>;
   send: (res: ServerResponse, status: number, body: unknown) => void;
+  secretKey?: string;
 }
 const object = (value: unknown): value is Row => value !== null && typeof value === "object" && !Array.isArray(value);
 const fail = (status: number, message: string): never => { throw new ObservationError(status, message); };
@@ -29,6 +30,7 @@ function validInput(body: Row) {
 }
 export function createObservationRouter(deps: ObservationRouterDeps) {
   const store = openObservationStore(deps.db);
+  const secret = deps.secretKey || randomBytes(32).toString("hex");
   function reconcileProfiles() {
     const ids = new Set(deps.loadData().profiles.map((profile) => profile.id));
     const rows = store.db.prepare("select id,baby_id from observation_devices where baby_id is not null").all() as Row[];
@@ -93,8 +95,17 @@ export function createObservationRouter(deps: ObservationRouterDeps) {
         const iphone = path.endsWith("/iphone");
         const auth = req.headers.authorization ?? "";
         const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+        if (!token) return fail(401, "缺少设备凭证。");
         const device = iphone ? iphoneCredential(token, now) : authenticateDevice(store, token);
-        if (!device) return fail(401, "设备凭证无效。");
+        if (!device) {
+          if (iphone) {
+            if (authenticateDevice(store, token)) return fail(401, "这是通用设备凭证，请使用设备卡片里「安装配置」或「一键安装 iPhone 快捷指令」生成的配置。");
+            if (/^[A-Za-z0-9_-]{43}$/.test(token) && store.db.prepare("select 1 from observation_iphone_credentials where token_hash=? and activated=0 and expires_at<=?").get(tokenHash(token), now)) {
+              return fail(401, "iPhone 安装配置已过期，请在设备卡片重新生成配置。");
+            }
+          }
+          return fail(401, "设备凭证无效。");
+        }
         if (device.status !== "active") return fail(403, "设备已暂停或撤销。");
         if (device.baby_id && !profileExists(loadData(), device.baby_id)) {
           reconcileProfiles();
@@ -145,8 +156,32 @@ export function createObservationRouter(deps: ObservationRouterDeps) {
         return send(res, 200, { candidates: listCandidates(store, babyId) });
       }
       const iphoneMatch = /^\/sync\/observations\/devices\/([\w-]+)\/iphone$/.exec(path);
+      const credentialMatch = /^\/sync\/observations\/devices\/([\w-]+)\/credential$/.exec(path);
+      const rotateMatch = /^\/sync\/observations\/devices\/([\w-]+)\/credential\/rotate$/.exec(path);
       const deviceMatch = /^\/sync\/observations\/devices\/([\w-]+)$/.exec(path);
       const resolveMatch = /^\/sync\/observations\/candidates\/([\w-]+)\/resolve$/.exec(path);
+      if (credentialMatch && req.method === "GET") {
+        const device = getDeviceRow(store, credentialMatch[1]!);
+        if (!device) return fail(404, "设备不存在。");
+        if (device.status === "revoked") return fail(409, "设备已撤销。");
+        return send(res, 200, { token: decryptToken(device.token_enc, secret), bindingVersion: device.binding_version });
+      }
+      if (rotateMatch && req.method === "POST") {
+        return send(res, 200, rotateDeviceCredential(store, rotateMatch[1]!, secret));
+      }
+      if (iphoneMatch && req.method === "GET") {
+        const device = getDeviceRow(store, iphoneMatch[1]!);
+        if (!device) return fail(404, "设备不存在。");
+        if (device.status !== "active") return fail(409, "设备已暂停或撤销。");
+        const row = store.db.prepare(`select token_enc,activated,expires_at from observation_iphone_credentials
+          where device_id=? and binding_version=? and (activated=1 or expires_at>?)
+          order by activated asc, rowid desc limit 1`).get(device.id, device.binding_version, now) as Row | undefined;
+        const token = row ? decryptToken(row.token_enc, secret) : null;
+        return send(res, 200, token
+          ? { token, activated: Boolean(row!.activated), expiresAt: row!.activated ? null : new Date(row!.expires_at).toISOString() }
+          : { token: null, activated: false, expiresAt: null });
+      }
+      if (deviceMatch && req.method === "DELETE") return send(res, 200, deleteDevice(store, deviceMatch[1]!));
       if (req.method === "POST" && path === "/sync/observations/cleanup") return send(res, 200, { cleared: store.purge(now) });
       if ((path === "/sync/observations/devices" && req.method === "POST") || (deviceMatch && req.method === "PATCH") || (iphoneMatch && req.method === "POST") || (resolveMatch && req.method === "POST")) {
         const parsed = await deps.readJsonBody(req); if (parsed.status) return send(res, parsed.status, { error: parsed.error });
@@ -163,13 +198,13 @@ export function createObservationRouter(deps: ObservationRouterDeps) {
           const expiresAt = now + 15 * 60_000;
           store.transaction(() => {
             store.db.prepare("delete from observation_iphone_credentials where device_id=? and activated=0").run(device.id);
-            store.db.prepare("insert into observation_iphone_credentials(token_hash,device_id,binding_version,time_zone,expires_at) values(?,?,?,?,?)").run(tokenHash(token), device.id, device.binding_version, body.timeZone as string, expiresAt);
+            store.db.prepare("insert into observation_iphone_credentials(token_hash,token_enc,device_id,binding_version,time_zone,expires_at) values(?,?,?,?,?,?)").run(tokenHash(token), encryptToken(token, secret), device.id, device.binding_version, body.timeZone as string, expiresAt);
           });
           return send(res, 200, { token, expiresAt: new Date(expiresAt).toISOString() });
         }
-        if (deviceMatch) return send(res, 200, updateDevice(store, loadData(), deviceMatch[1]!, body, now));
+        if (deviceMatch) return send(res, 200, updateDevice(store, loadData(), deviceMatch[1]!, body, now, secret));
         if (resolveMatch) return send(res, 200, resolveCandidate(store, loadData, deps.pushRecords, resolveMatch[1]!, body, now));
-        return send(res, 201, createDevice(store, loadData(), body, now));
+        return send(res, 201, createDevice(store, loadData(), body, now, secret));
       }
       return fail(404, "没有这个接口。");
     } catch (error) {

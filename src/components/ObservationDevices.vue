@@ -20,6 +20,7 @@ const busy = ref(false);
 const error = ref("");
 const notice = ref("");
 const credential = ref<{ id: string; name: string; token: string; bindingVersion: number } | null>(null);
+const revealed = reactive<Record<string, { open: boolean; token: string | null; loaded: boolean; loading: boolean }>>({});
 const pairing = reactive({ name: "", kind: "baby" as BindingKind, babyId: props.babyId, room: "", heartbeatSeconds: "" });
 const editingId = ref("");
 const binding = reactive({ kind: "baby" as BindingKind, babyId: "", room: "" });
@@ -58,7 +59,11 @@ const reportExample = computed(() => `{
 
 watch(() => props.babyId, (id) => { pairing.babyId = id; });
 onMounted(() => { void refresh(); });
-onBeforeUnmount(() => { mounted = false; credential.value = null; });
+onBeforeUnmount(() => {
+  mounted = false;
+  credential.value = null;
+  for (const key of Object.keys(revealed)) delete revealed[key];
+});
 
 function validBinding(value: { kind: BindingKind; babyId: string; room: string }) {
   return value.kind === "baby"
@@ -102,6 +107,7 @@ async function refresh(background = false) {
 function saveDevice(result: DeviceResult) {
   ++listSeq;
   devices.value = [result.device, ...devices.value.filter((device) => device.id !== result.device.id)];
+  delete revealed[result.device.id];
   if (result.token) credential.value = { id: result.device.id, name: result.device.name, token: result.token, bindingVersion: result.device.bindingVersion };
   void poll();
 }
@@ -162,6 +168,101 @@ function changeStatus(device: ObservationDevice, status: "active" | "paused" | "
       !window.confirm("暂停会停用此 iPhone 的上报凭证，恢复后需重新安装快捷指令。确定暂停？")) return;
   if (status === "revoked" && !window.confirm(`确定撤销「${device.name}」？撤销后设备不能再上报，需要重新配对。`)) return;
   void update(device, { status }, "status");
+}
+
+async function removeDevice(device: ObservationDevice) {
+  if (busy.value || device.status !== "revoked") return;
+  if (!window.confirm(`确定永久删除已撤销设备「${device.name}」？设备记录和关联的未核对观察将被移除，已确认的照护记录会保留。`)) return;
+  busy.value = true;
+  error.value = "";
+  notice.value = "";
+  try {
+    await syncApiRequest<{ deleted: boolean; id: string }>("DELETE", `/sync/observations/devices/${encodeURIComponent(device.id)}`);
+    if (!mounted) return;
+    devices.value = devices.value.filter((item) => item.id !== device.id);
+    delete revealed[device.id];
+    if (credential.value?.id === device.id) credential.value = null;
+    notice.value = `已删除撤销设备「${device.name}」。`;
+    void poll();
+  } catch (cause) {
+    if (mounted) error.value = failure(cause, "删除可能已执行，请刷新列表检查。");
+  } finally {
+    if (mounted) busy.value = false;
+  }
+}
+
+async function fetchDeviceToken(device: ObservationDevice) {
+  const state = (revealed[device.id] ??= { open: false, token: null, loaded: false, loading: false });
+  if (state.loaded && state.token) return state.token;
+  state.loading = true;
+  error.value = "";
+  try {
+    const result = await syncApiRequest<{ token: string | null; bindingVersion: number }>(
+      "GET", `/sync/observations/devices/${encodeURIComponent(device.id)}/credential`,
+    );
+    if (!mounted) return null;
+    state.token = result.token;
+    state.loaded = true;
+    return result.token;
+  } catch (cause) {
+    if (mounted) error.value = failure(cause);
+    return null;
+  } finally {
+    if (mounted) state.loading = false;
+  }
+}
+
+async function toggleDeviceToken(device: ObservationDevice) {
+  const state = (revealed[device.id] ??= { open: false, token: null, loaded: false, loading: false });
+  if (state.open) {
+    state.open = false;
+    state.token = null;
+    state.loaded = false;
+    return;
+  }
+  await fetchDeviceToken(device);
+  if (mounted && state.loaded) state.open = true;
+}
+
+async function copyDeviceToken(device: ObservationDevice) {
+  const token = await fetchDeviceToken(device);
+  if (!mounted) return;
+  if (!token) {
+    const state = revealed[device.id];
+    if (state) state.open = true;
+    error.value = "该旧设备未保存可查看的通用授权码，请点「重新生成」获取新授权码。";
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(token);
+    if (mounted) notice.value = `已复制「${device.name}」的通用设备授权码。`;
+  } catch {
+    const state = revealed[device.id];
+    if (state) state.open = true;
+    if (mounted) error.value = "复制失败，请从下方手动选中并复制。";
+  }
+}
+
+async function rotateToken(device: ObservationDevice) {
+  if (busy.value || !window.confirm(`确定重新生成「${device.name}」的通用设备授权码？旧授权码会立即失效（不影响 iPhone 快捷指令凭证）。`)) return;
+  const state = (revealed[device.id] ??= { open: false, token: null, loaded: false, loading: false });
+  state.loading = true;
+  error.value = "";
+  notice.value = "";
+  try {
+    const result = await syncApiRequest<{ token: string; bindingVersion: number }>(
+      "POST", `/sync/observations/devices/${encodeURIComponent(device.id)}/credential/rotate`, {},
+    );
+    if (!mounted) return;
+    state.token = result.token;
+    state.loaded = true;
+    state.open = true;
+    notice.value = `已为「${device.name}」生成新的通用设备授权码，旧码已失效。`;
+  } catch (cause) {
+    if (mounted) error.value = failure(cause);
+  } finally {
+    if (mounted) state.loading = false;
+  }
 }
 
 async function cleanup() {
@@ -227,14 +328,14 @@ function skewLabel(value: number | null) {
     <p v-if="notice" class="message" role="status">{{ notice }}</p>
 
     <div v-if="credential" class="credential" aria-live="polite">
-      <strong>{{ credential.name }}的设备凭证</strong>
+      <strong>{{ credential.name }}的通用设备凭证</strong>
       <p>设备 ID：<code>{{ credential.id }}</code></p>
-      <p>只在此处显示一次，关闭或离开页面后无法找回。请复制到采集设备；不要使用家庭密钥上报。</p>
-      <label class="field"><span>设备凭证</span><textarea :value="credential.token" readonly rows="2" spellcheck="false" @focus="($event.target as HTMLTextAreaElement).select()" /></label>
+      <p>用于命令行或自定义设备上报；iPhone 请直接点下方设备卡片的「一键安装 iPhone 快捷指令」或「安装配置」，不要把此码填入 iPhone 快捷指令。关闭后仍可在设备详情中按需查看或复制。</p>
+      <label class="field"><span>通用设备凭证</span><textarea :value="credential.token" readonly rows="2" spellcheck="false" @focus="($event.target as HTMLTextAreaElement).select()" /></label>
       <p>绑定版本：{{ credential.bindingVersion }}</p>
       <div class="actions">
         <button class="button button-secondary" type="button" @click="copyCredential">复制凭证</button>
-        <button class="button button-ghost" type="button" @click="credential = null">已保存，关闭</button>
+        <button class="button button-ghost" type="button" @click="credential = null">关闭</button>
       </div>
     </div>
 
@@ -272,8 +373,18 @@ function skewLabel(value: number | null) {
           :device="device" :live="latest.get(device.id)" :connected="connected" :server-time="snapshot?.serverTime"
           :disabled="busy" @refresh="poll" />
         <details class="device-details">
-        <summary>设备详情与心跳</summary>
+        <summary>设备详情、授权码与心跳</summary>
         <p>设备 ID：<code>{{ device.id }}</code></p>
+        <div v-if="device.status !== 'revoked'" class="token-box">
+          <p>通用设备授权码：<code>{{ revealed[device.id]?.open ? (revealed[device.id]?.token ?? "旧设备未留存，请点重新生成") : "••••••••••••••••" }}</code></p>
+          <div class="actions">
+            <button class="button button-ghost" type="button" :disabled="busy || revealed[device.id]?.loading" @click="toggleDeviceToken(device)">
+              {{ revealed[device.id]?.loading ? "读取中…" : revealed[device.id]?.open ? "隐藏授权码" : "查看授权码" }}
+            </button>
+            <button class="button button-ghost" type="button" :disabled="busy || revealed[device.id]?.loading" @click="copyDeviceToken(device)">复制授权码</button>
+            <button class="button button-ghost" type="button" :disabled="busy || revealed[device.id]?.loading" @click="rotateToken(device)">重新生成</button>
+          </div>
+        </div>
         <p>最近上报：{{ formatTime(device.lastEventAt) }} · 最近心跳：{{ formatTime(device.lastHeartbeatAt) }}</p>
         <p>心跳间隔：{{ device.heartbeatIntervalMs === null ? '未配置' : `${device.heartbeatIntervalMs / 1000} 秒` }} · 覆盖：{{ device.coverage === 'unknown' ? '未知' : device.coverage === 'interrupted' ? '当前有缺口' : '最近心跳正常' }}</p>
         <p>时钟差：{{ skewLabel(device.clockSkewMs) }}</p>
@@ -283,6 +394,9 @@ function skewLabel(value: number | null) {
           <button class="button button-secondary" type="button" :disabled="busy || !!credential" @click="changeStatus(device, device.status === 'active' ? 'paused' : 'active')">{{ device.status === 'active' ? '暂停' : '恢复' }}</button>
           <button class="button button-secondary" type="button" :disabled="busy || !!credential" @click="startBinding(device)">换绑</button>
           <button class="button button-ghost danger" type="button" :disabled="busy || !!credential" @click="changeStatus(device, 'revoked')">撤销设备</button>
+        </div>
+        <div v-else class="actions">
+          <button class="button button-ghost danger" type="button" :disabled="busy" @click="removeDevice(device)">删除设备</button>
         </div>
         <form v-if="editingId === device.id && device.status !== 'revoked'" class="form binding-form" @submit.prevent="update(device, bindingBody(binding), 'binding')">
           <strong>换绑设备</strong>
@@ -310,6 +424,7 @@ summary { cursor: pointer; font-weight: 600; min-height: 44px; padding-top: 10px
 .live-state span { background: var(--muted); width: 8px; height: 8px; border-radius: 50%; }
 .live-state.connected span { background: #419366; }
 .device-details { font-size: 13px; border-top: 1px solid var(--line); }
+.token-box { display: grid; gap: 6px; padding: 10px; margin: 6px 0; border-radius: 10px; background: var(--tint); }
 .device, .device-heading, .device-details code { overflow-wrap: anywhere; min-width: 0; }
 .form, .instructions, .device-list { display: grid; gap: 12px; }
 .form, .instructions { margin-top: 14px; }

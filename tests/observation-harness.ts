@@ -8,7 +8,7 @@ export async function observationHarness(file = ":memory:", rejectWrites = false
   const clock = () => now;
   const store = openStore(file, clock);
   store.push({ deviceId: "family", singletons: { profiles: [{ id: "baby-a", name: "A", birthDate: "2025-01-01" }, { id: "baby-b", name: "B", birthDate: "2025-01-01" }] } });
-  const router = createObservationRouter({ db: store.db, loadData: store.botData, pushRecords: (records) => { const result = store.push({ deviceId: "observation", records }); return rejectWrites ? { ...result, rejected: [{ kind: "entry", id: "injected" }] } : result; }, clock,
+  const router = createObservationRouter({ db: store.db, loadData: store.botData, pushRecords: (records) => { const result = store.push({ deviceId: "observation", records }); return rejectWrites ? { ...result, rejected: [{ kind: "entry", id: "injected" }] } : result; }, clock, secretKey: "family",
     readJsonBody: async (req) => { const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk)); try { return { body: JSON.parse(Buffer.concat(chunks).toString() || "{}") }; } catch { return { status: 400, error: "JSON" }; } },
     send: (res, status, body) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); },
   });

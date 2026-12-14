@@ -19,7 +19,8 @@ const emit = defineEmits<{ refresh: [] }>();
 const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
   (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 const installing = ref(false);
-const setup = ref<{ text: string; expiresAt: string }>();
+const loadingConfig = ref(false);
+const setup = ref<{ text: string; activated: boolean; expiresAt: string | null }>();
 const showConfig = ref(false);
 const message = ref("");
 const error = ref("");
@@ -32,7 +33,7 @@ const active = computed(() => props.device.status === "active" &&
 const serverNow = computed(() => props.serverTime ? Date.parse(props.serverTime) : Date.now());
 const result = computed(() => probe.value ? testResult(probe.value, props.live, props.connected, serverNow.value) : null);
 const seconds = computed(() => probe.value ? Math.ceil(Math.max(0, probe.value.startedAt + probeDuration - serverNow.value) / 1000) : 0);
-const locked = computed(() => installing.value || props.disabled || !active.value);
+const locked = computed(() => installing.value || loadingConfig.value || props.disabled || !active.value);
 let disposed = false;
 
 try {
@@ -55,9 +56,9 @@ watch(active, enabled => {
   }
 });
 watch(serverNow, now => {
-  if (setup.value && now >= Date.parse(setup.value.expiresAt)) {
+  if (setup.value?.expiresAt && now >= Date.parse(setup.value.expiresAt)) {
     clearSetup();
-    message.value = props.live?.installed ? "" : "配置已过期，请重新安装。";
+    message.value = props.live?.installed ? "" : "配置已过期，请重新生成或重新安装。";
   }
 });
 watch(result, state => {
@@ -78,8 +79,61 @@ async function prepare() {
   );
   if (disposed || !active.value) throw new Error("设备状态已改变，请重新打开设备卡片。");
   const text = configurationText(location.origin, response.token);
-  setup.value = { text, expiresAt: response.expiresAt };
+  setup.value = { text, activated: false, expiresAt: response.expiresAt };
   return text;
+}
+
+async function openConfig(forceRotate = false) {
+  if (locked.value) return;
+  error.value = "";
+  message.value = "";
+  if (location.protocol !== "https:") {
+    error.value = "请在 iPhone 的 Safari 中打开家庭站点的 HTTPS 地址再获取配置。";
+    return;
+  }
+  if (!forceRotate && setup.value) {
+    clearSetup();
+    return;
+  }
+  loadingConfig.value = true;
+  try {
+    if (forceRotate) {
+      await prepare();
+      showConfig.value = false;
+      message.value = "已生成新的 iPhone 安装配置，默认隐藏，可直接复制或展开查看。";
+      return;
+    }
+    const existing = await syncApiRequest<{ token: string | null; activated: boolean; expiresAt: string | null }>(
+      "GET", `/sync/observations/devices/${encodeURIComponent(props.device.id)}/iphone`,
+    );
+    if (disposed || !active.value) return;
+    if (existing.token) {
+      setup.value = {
+        text: configurationText(location.origin, existing.token),
+        activated: existing.activated,
+        expiresAt: existing.expiresAt,
+      };
+    } else {
+      await prepare();
+    }
+    showConfig.value = false;
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : "未能获取安装配置，请重试。";
+  } finally {
+    loadingConfig.value = false;
+  }
+}
+
+async function copySetup() {
+  if (!setup.value) return;
+  error.value = "";
+  try {
+    await navigator.clipboard.writeText(setup.value.text);
+    message.value = "iPhone 安装配置已复制，请粘贴到快捷指令导入或第 1 步文本中。";
+  } catch {
+    showConfig.value = true;
+    error.value = "自动复制未成功，请点击下方文本框手动全选复制。";
+  }
 }
 
 async function install() {
@@ -147,21 +201,28 @@ function startTest() {
           <Smartphone :size="16" aria-hidden="true" />
           {{ installing ? "准备中…" : live?.installed ? "重新安装快捷指令" : "一键安装 iPhone 快捷指令" }}
         </button>
+        <button class="button button-secondary" type="button" :disabled="locked" @click="openConfig(false)">
+          {{ loadingConfig ? "读取中…" : setup ? "收起配置" : "安装配置" }}
+        </button>
         <button class="button button-secondary" type="button" :disabled="locked || !connected" @click="startTest">测试连接</button>
       </div>
       <p v-if="!isIOS" class="hint">请在要上报的 iPhone 上打开本页安装。其他设备可点「测试连接」获取测试参数。</p>
       <p v-if="message" role="status">{{ message }}</p>
       <p v-if="error" class="form-error" role="alert">{{ error }}</p>
       <div v-if="setup" class="setup">
-        <strong>请在 {{ time(setup.expiresAt) }} 前首次运行</strong>
-        <p>在「下载项」打开 BabyTime.shortcut，粘贴配置并添加。回到这里点「测试连接」，首次使用请允许访问家庭站点。</p>
+        <strong v-if="setup.activated">当前 iPhone 安装配置已激活（默认隐藏）</strong>
+        <strong v-else-if="setup.expiresAt">请在 {{ time(setup.expiresAt) }} 前首次运行（默认隐藏）</strong>
+        <p>在「下载项」打开 BabyTime.shortcut，粘贴这里的安装配置并添加（不要使用通用设备凭证）。回到这里点「测试连接」，首次使用请允许访问家庭站点。</p>
         <p>配置仅供这台设备使用，含上报凭证。不要转发配置或已配置的指令。</p>
-        <label v-if="showConfig">安装配置
+        <label v-if="showConfig">iPhone 安装配置
           <textarea :value="setup.text" rows="3" readonly spellcheck="false" @focus="($event.target as HTMLTextAreaElement).select()" />
         </label>
+        <p v-else class="masked">配置已隐藏：<code>{"url":"…","authorization":"Bearer ••••••••"}</code></p>
         <div class="controls">
-          <a :href="shortcutAsset" class="button button-secondary">打开安装包</a>
-          <button class="button button-ghost" type="button" @click="showConfig = !showConfig">{{ showConfig ? "隐藏配置" : "手动复制" }}</button>
+          <button class="button button-secondary" type="button" @click="copySetup">复制配置</button>
+          <button class="button button-ghost" type="button" @click="showConfig = !showConfig">{{ showConfig ? "隐藏配置" : "显示配置" }}</button>
+          <button class="button button-ghost" type="button" :disabled="locked" @click="openConfig(true)">重新生成</button>
+          <a :href="shortcutAsset" class="button button-ghost">打开安装包</a>
           <button class="button button-ghost" type="button" @click="clearSetup(); message = ''; error = ''">关闭</button>
         </div>
       </div>
@@ -199,7 +260,7 @@ function startTest() {
 .controls > [aria-disabled=true] { opacity: .55; }
 .setup, .probe { padding: 12px; border-radius: 12px; background: var(--tint); }
 .probe strong { display: inline-flex; align-items: center; gap: 6px; }
-small, .hint { color: var(--muted); font-size: 13px; }
+small, .hint, .masked { color: var(--muted); font-size: 13px; }
 p { margin: 0; }
 summary { cursor: pointer; min-height: 44px; padding-top: 10px; color: var(--accent); }
 textarea { display: block; width: 100%; padding: 8px; color: var(--ink); background: var(--surface); font-size: 16px; border: 1px solid var(--line); border-radius: 10px; }
