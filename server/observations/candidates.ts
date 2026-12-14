@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { groupSoundEvents } from "../../src/domain/sound-events.ts";
 import { eventLocalTime } from "../../src/domain/observation-review.ts";
 import { ongoingSleep } from "../../src/domain/sleep.ts";
+import type { CareObservation } from "../../src/domain/care-types.ts";
 import type { GrowthEntry } from "../../src/types.ts";
 import type { ObservationCandidate } from "../../src/domain/observations.ts";
 import type { BotDataSnapshot } from "../bot/types.ts";
@@ -12,6 +13,29 @@ import { validCalendarTime, type ObservationStore, type Row } from "./store.ts";
 
 const fail = (status: number, message: string): never => { throw new ObservationError(status, message); };
 const object = (value: unknown): value is Row => value !== null && typeof value === "object" && !Array.isArray(value);
+const validSourceText = (value: unknown) => value === undefined || (typeof value === "string" && value.length <= 500);
+function validateResolvedCare(care: unknown): care is CareObservation {
+  if (!object(care) || !validSourceText(care.sourceText)) return false;
+  if (care.kind === "sleep") {
+    return care.sleepState === "awake" && Object.keys(care).every((key) => ["kind", "sleepState", "sourceText"].includes(key));
+  }
+  if (care.kind === "feeding") {
+    if (Object.keys(care).some((key) => !["kind", "feedingMethod", "amountMl", "durationMinutes", "sourceText"].includes(key))) return false;
+    if (care.feedingMethod !== undefined && !["bottle-formula", "bottle-breastmilk", "breast", "solid"].includes(care.feedingMethod)) return false;
+    if (care.amountMl !== undefined && (typeof care.amountMl !== "number" || !Number.isFinite(care.amountMl) || care.amountMl < 1 || care.amountMl > 1000)) return false;
+    if (care.durationMinutes !== undefined && (typeof care.durationMinutes !== "number" || !Number.isFinite(care.durationMinutes) || care.durationMinutes < 1 || care.durationMinutes > 240)) return false;
+    return true;
+  }
+  if (care.kind === "diaper") {
+    return Object.keys(care).every((key) => ["kind", "diaper", "sourceText"].includes(key))
+      && ["dirty", "wet", "mixed", "changed"].includes(care.diaper);
+  }
+  if (care.kind === "note") {
+    return Object.keys(care).every((key) => ["kind", "sourceText"].includes(key))
+      && typeof care.sourceText === "string" && care.sourceText.trim().length > 0;
+  }
+  return false;
+}
 export function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
   if (object(value)) return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`;
@@ -93,32 +117,63 @@ export function resolveCandidate(store: ObservationStore, loadData: () => BotDat
           recordId = target.id;
           before = null; after = null;
         } else {
-          if (!object(body.care) || body.care.kind !== "sleep" || body.care.sleepState !== "awake" || Object.keys(body.care).some((key) => !["kind", "sleepState", "sourceText"].includes(key)) || (body.care.sourceText !== undefined && (typeof body.care.sourceText !== "string" || body.care.sourceText.length > 500))) return fail(400, "声音候选只能确认醒来或关联手记。");
-          const duplicate = data.entries.find((entry) => entry.babyId === babyId && entry.care?.kind === body.care.kind && Math.abs(Date.parse(`${entry.capturedAt}:00Z`) - Date.parse(`${capturedAt}:00Z`)) <= 5 * 60_000 && entry.care?.sleepState === body.care.sleepState);
-          if (duplicate) return fail(409, "附近已有同类记录，请选择合并。");
+          if (!validateResolvedCare(body.care)) return fail(400, "声音候选仅支持确认醒来、喂奶、换尿布、哭闹备注或关联手记。");
+          if (body.care.kind === "sleep") {
+            const duplicate = data.entries.find((entry) => entry.babyId === babyId && entry.care?.kind === "sleep" && Math.abs(Date.parse(`${entry.capturedAt}:00Z`) - Date.parse(`${capturedAt}:00Z`)) <= 5 * 60_000 && entry.care?.sleepState === body.care.sleepState);
+            if (duplicate) return fail(409, "附近已有同类记录，请选择合并。");
 
-          const entries = data.entries.filter((entry) => entry.babyId === babyId);
-          const civilEntries = entries.map((entry) => ({ ...entry, capturedAt: `${entry.capturedAt}:00Z` }));
-          const current = ongoingSleep(civilEntries, new Date(`${capturedAt}:00Z`));
-          const currentSleep = entries.find((entry) => entry.id === current?.id);
-          if (currentSleep) {
-            if (entries.some(entry => entry.care?.kind === "sleep" && entry.capturedAt > currentSleep.capturedAt)) {
-              return fail(409, "这段睡眠之后已有记录，请先核对家人的手记。");
-            }
-            const startMs = localTimeMs(currentSleep.capturedAt, evidence.timeZone);
-            if (startMs === undefined) return fail(409, "入睡时间在设备时区无效或有歧义，请关联手记。");
-            const device = getDevice(store, evidence.deviceId, now);
-            if (!device || device.bindingVersion !== evidence.bindingVersion) {
-              return fail(409, "设备已换绑，旧信号请手动核对后关联手记。");
-            }
-            if (device.gaps.some(gap => Date.parse(gap.from) < capturedMs && Date.parse(gap.to) > startMs)) {
-              return fail(409, "这段时间有心跳缺口，请根据实际情况手动补记或关联手记。");
-            }
-            const minutes = (capturedMs - startMs) / 60000;
-            if (minutes <= 0 || minutes > 1440) return fail(400, "睡眠时间无效。");
-            before = currentSleep;
-            after = { ...currentSleep, care: { ...currentSleep.care!, sleepState: "duration", durationMinutes: minutes }, updatedAt: new Date(now).toISOString(), deviceId: "observation" };
-          } else return fail(409, "没有可结束的进行中睡眠，请关联手记或忽略。");
+            const entries = data.entries.filter((entry) => entry.babyId === babyId);
+            const civilEntries = entries.map((entry) => ({ ...entry, capturedAt: `${entry.capturedAt}:00Z` }));
+            const current = ongoingSleep(civilEntries, new Date(`${capturedAt}:00Z`));
+            const currentSleep = entries.find((entry) => entry.id === current?.id);
+            if (currentSleep) {
+              if (entries.some(entry => entry.care?.kind === "sleep" && entry.capturedAt > currentSleep.capturedAt)) {
+                return fail(409, "这段睡眠之后已有记录，请先核对家人的手记。");
+              }
+              const startMs = localTimeMs(currentSleep.capturedAt, evidence.timeZone);
+              if (startMs === undefined) return fail(409, "入睡时间在设备时区无效或有歧义，请关联手记。");
+              const device = getDevice(store, evidence.deviceId, now);
+              if (!device || device.bindingVersion !== evidence.bindingVersion) {
+                return fail(409, "设备已换绑，旧信号请手动核对后关联手记。");
+              }
+              if (device.gaps.some(gap => Date.parse(gap.from) < capturedMs && Date.parse(gap.to) > startMs)) {
+                return fail(409, "这段时间有心跳缺口，请根据实际情况手动补记或关联手记。");
+              }
+              const minutes = (capturedMs - startMs) / 60000;
+              if (minutes <= 0 || minutes > 1440) return fail(400, "睡眠时间无效。");
+              before = currentSleep;
+              after = { ...currentSleep, care: { ...currentSleep.care!, sleepState: "duration", durationMinutes: minutes }, updatedAt: new Date(now).toISOString(), deviceId: "observation" };
+            } else return fail(409, "没有可结束的进行中睡眠，请改选喂奶、换尿布、哭闹备注、关联手记或忽略。");
+          } else {
+            const duplicate = data.entries.find((entry) =>
+              entry.babyId === babyId &&
+              entry.care?.kind === body.care.kind &&
+              Math.abs(Date.parse(`${entry.capturedAt}:00Z`) - Date.parse(`${capturedAt}:00Z`)) <= 5 * 60_000 &&
+              (body.care.kind !== "note" || entry.care?.sourceText === body.care.sourceText.trim()),
+            );
+            if (duplicate) return fail(409, "附近已有同类记录，请选择关联手记。");
+            const title = body.care.kind === "feeding" ? "喂奶" : body.care.kind === "diaper" ? "换尿布" : "哭闹记录";
+            const tag = body.care.kind === "feeding" ? "喂奶" : body.care.kind === "diaper" ? "换尿布" : "日常备注";
+            const trimmedSource = typeof body.care.sourceText === "string" && body.care.sourceText.trim()
+              ? body.care.sourceText.trim()
+              : `家长核对设备观察后记录${title}`;
+            const createdCare: CareObservation = { ...body.care, sourceText: trimmedSource };
+            before = null;
+            after = {
+              id: randomUUID(),
+              babyId,
+              title,
+              note: body.care.kind === "note" ? trimmedSource : "",
+              capturedAt,
+              tag,
+              milestone: false,
+              favorite: false,
+              mediaIds: [],
+              care: createdCare,
+              updatedAt: new Date(now).toISOString(),
+              deviceId: "observation",
+            };
+          }
           recordId = after.id;
           write([{ kind: "entry", id: after.id, payload: after as unknown as Row }]);
         }

@@ -33,6 +33,12 @@ test("房间候选必须指定宝宝，调整归属或时间使用显式操作�
   const merged = reviewRequest(item, "merge", "a", time, "four", milk);
   assert.equal(merged.recordUpdatedAt, milk.updatedAt);
   assert.equal(merged.care, undefined);
-  assert.throws(() => reviewRequest(item, "merge", "a", time, "five", { ...milk, babyId: "b" }), /手记/);
+  assert.throws(() => reviewRequest(roomItem, "merge", "a", time, "five", { ...milk, babyId: "b" }), /手记/);
   assert.deepEqual(reviewRequest(roomItem, "ignore", "", time, "six"), { operationId: "six", version: 3, decision: "ignore" });
+  const diaperReq = reviewRequest(item, "accept", "a", time, "seven", undefined, { kind: "diaper", diaper: "dirty", sourceText: "拉粑粑" });
+  assert.equal(diaperReq.care?.kind, "diaper");
+  assert.equal(diaperReq.care?.diaper, "dirty");
+  const twentyFiveLater = { ...milk, id: "late", capturedAt: "2026-12-13T02:38" };
+  assert.deepEqual(nearbyEntries([milk, twentyFiveLater], "a", time, 20).map(e => e.id), ["milk"]);
+  assert.deepEqual(nearbyEntries([milk, twentyFiveLater], "a", time, 30).map(e => e.id), ["milk", "late"]);
 });

@@ -19,7 +19,8 @@ export type ProactiveRuleKind =
   | "handoff_summary"
   | "health_reminder"
   | "ongoing_sleep_guard"
-  | "feeding_window_hint";
+  | "feeding_window_hint"
+  | "observation_digest";
 
 export interface BotCard {
   kind: CareKind | "stat" | "health" | "memory";
@@ -116,6 +117,7 @@ export interface BotRuleConfig {
   minute?: number;
   thresholdMinutes?: number;
   offsetMinutes?: number;
+  delayMinutes?: number;
   quietStart?: string;
   quietEnd?: string;
 }

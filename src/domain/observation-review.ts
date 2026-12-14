@@ -1,3 +1,4 @@
+import type { CareObservation } from "./care-types.ts";
 import type { GrowthEntry } from "../types.ts";
 import type { ObservationCandidate, ObservationDecision, ObservationEvidence, ResolveObservationInput } from "./observations.ts";
 
@@ -14,7 +15,7 @@ export function observationTime(event: ObservationEvidence) {
   return eventLocalTime(event.occurredAt, event.timeZone);
 }
 
-export function nearbyEntries(entries: GrowthEntry[], babyId: string, time: string) {
+export function nearbyEntries(entries: GrowthEntry[], babyId: string, time: string, windowMinutes = 30) {
   if (!babyId || !time) return [];
   const target = Date.parse(`${time}:00Z`);
   const distance = (entry: GrowthEntry) => {
@@ -22,13 +23,13 @@ export function nearbyEntries(entries: GrowthEntry[], babyId: string, time: stri
     const end = start + (entry.care?.kind === "sleep" ? entry.care.durationMinutes ?? 0 : 0) * 60_000;
     return Math.min(Math.abs(target - start), Math.abs(target - end));
   };
-  return entries.filter(entry => !entry.demo && entry.babyId === babyId && entry.care && distance(entry) <= 30 * 60_000)
+  return entries.filter(entry => !entry.demo && entry.babyId === babyId && entry.care && distance(entry) <= windowMinutes * 60_000)
     .sort((left, right) => distance(left) - distance(right));
 }
 
 export function reviewRequest(
   item: ObservationCandidate, decision: ObservationDecision, babyId: string, time: string,
-  operationId: string, entry?: GrowthEntry,
+  operationId: string, entry?: GrowthEntry, care?: CareObservation,
 ): ResolveObservationInput {
   const base = { operationId, version: item.version, decision };
   if (decision === "ignore" || decision === "undo") return base;
@@ -43,6 +44,6 @@ export function reviewRequest(
   const adjusted = time !== observationTime(item.evidence[0]!) || (item.babyId && babyId !== item.babyId);
   return {
     ...base, decision: adjusted ? "adjust" : "accept", babyId, capturedAt: time,
-    care: { kind: "sleep", sleepState: "awake", sourceText: "家长核对设备观察后确认醒来" },
+    care: care ?? { kind: "sleep", sleepState: "awake", sourceText: "家长核对设备观察后确认醒来" },
   };
 }

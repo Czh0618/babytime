@@ -84,6 +84,12 @@ function buildRulesPayload() {
     ) {
       config.offsetMinutes = defaults.offsetMinutes;
     }
+    if (
+      defaults.delayMinutes !== undefined &&
+      (typeof config.delayMinutes !== "number" || !Number.isFinite(config.delayMinutes))
+    ) {
+      config.delayMinutes = defaults.delayMinutes;
+    }
     return {
       ruleKind: rule.ruleKind,
       enabled: rule.enabled,
@@ -219,6 +225,10 @@ onMounted(async () => {
             <label v-if="rule.config.offsetMinutes !== undefined">
               <span>参考延后（分钟）</span>
               <input v-model.number="rule.config.offsetMinutes" type="number" min="5" max="240" />
+            </label>
+            <label v-if="rule.config.delayMinutes !== undefined">
+              <span>延迟入待办（分钟）</span>
+              <input v-model.number="rule.config.delayMinutes" type="number" min="5" max="240" />
             </label>
           </div>
         </li>

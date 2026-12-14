@@ -13,6 +13,7 @@ import {
 import { botRequestHash, handleBotChat, readBotTurn, resolveBotProfile } from "./runtime.ts";
 import { BotMessageManagementError, type BotStore } from "./store.ts";
 import { MAX_MESSAGE_BATCH, type MessageCategory, type MessageOperation, type MessageView } from "../../src/domain/message-management.ts";
+import type { ObservationCandidate } from "../../src/domain/observations.ts";
 import { BOT_CHAT_MAX_LENGTH, type BotDataSnapshot, type BotModelResponse, type BotTurnResult, type ProactiveRuleKind } from "./types.ts";
 
 type Row = Record<string, unknown>;
@@ -28,6 +29,7 @@ export interface BotRouterDeps {
   botStore: BotStore;
   loadData: () => BotDataSnapshot;
   pushRecords: BotPushFn;
+  pendingObservations?: (babyId: string) => ObservationCandidate[];
   clock: () => number;
   readJsonBody: (req: IncomingMessage) => Promise<BodyResult>;
   send: (res: ServerResponse, status: number, body: unknown) => void;
@@ -384,7 +386,7 @@ export function createBotRouter(deps: BotRouterDeps) {
       const body = parsed.body!;
       const babyId = typeof body.babyId === "string" ? body.babyId : undefined;
       const created = await runProactiveTick(
-        { botStore, loadData },
+        { botStore, loadData, pendingObservations: deps.pendingObservations },
         now,
         { babyId, force: body.force === true, ignoreQuietHours: body.ignoreQuietHours === true },
       );

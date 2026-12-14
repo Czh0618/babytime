@@ -5,6 +5,8 @@ import { buildHandoffSummary } from "../../src/domain/handoff.ts";
 import { healthCheckTasks } from "../../src/domain/health-checks.ts";
 import { deriveSleepSegments, formatMinutes, ongoingSleep } from "../../src/domain/sleep.ts";
 import { addDays, defaultVaccinePlan, vaccineTasks } from "../../src/domain/vaccines.ts";
+import { observationTime } from "../../src/domain/observation-review.ts";
+import type { ObservationCandidate } from "../../src/domain/observations.ts";
 import type { BabyProfile, GrowthEntry, VaccinationRecord } from "../../src/types.ts";
 import type { BotChannelAdapter, ProactiveNotice } from "./channel.ts";
 import type { BotStore } from "./store.ts";
@@ -78,6 +80,13 @@ export const PROACTIVE_RULE_DEFINITIONS: readonly ProactiveRuleDefinition[] = [
     defaultEnabled: false,
     defaultConfig: { offsetMinutes: 30, quietStart: DEFAULT_QUIET_START, quietEnd: DEFAULT_QUIET_END },
   },
+  {
+    ruleKind: "observation_digest",
+    label: "待核对设备观察汇总",
+    description: "设备上报哭声超过延迟时长仍未处理时，自动归入家庭待办；夜间免打扰时段静默积累，次日免打扰结束后合并提醒",
+    defaultEnabled: true,
+    defaultConfig: { delayMinutes: 20, quietStart: DEFAULT_QUIET_START, quietEnd: DEFAULT_QUIET_END },
+  },
 ];
 
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -112,6 +121,9 @@ export function normalizeRuleConfig(
   }
   if (defaults.offsetMinutes !== undefined) {
     config.offsetMinutes = clampRuleInt(raw.offsetMinutes, 5, 240, defaults.offsetMinutes);
+  }
+  if (defaults.delayMinutes !== undefined) {
+    config.delayMinutes = clampRuleInt(raw.delayMinutes, 5, 240, defaults.delayMinutes);
   }
   return config;
 }
@@ -165,10 +177,11 @@ function evaluateRule(options: {
   profile: BabyProfile;
   entries: GrowthEntry[];
   vaccinations: VaccinationRecord[];
+  observations?: ObservationCandidate[];
   now: Date;
   force?: boolean;
 }): { firedKey: string; text: string; cards: BotCard[]; report?: CareReport } | null {
-  const { rule, profile, entries, vaccinations, now, force } = options;
+  const { rule, profile, entries, vaccinations, observations, now, force } = options;
   const today = localDate(now);
   const name = profile.name || "宝宝";
 
@@ -296,6 +309,37 @@ function evaluateRule(options: {
     };
   }
 
+  if (rule.ruleKind === "observation_digest") {
+    if (!observations?.length) return null;
+    const delayMs = (rule.config.delayMinutes ?? 20) * 60_000;
+    const due = observations
+      .filter((item) => item.status === "pending" && item.evidence.length > 0)
+      .filter((item) => {
+        if (force) return true;
+        const first = item.evidence[0]!;
+        const anchor = Date.parse(first.receivedAt || first.occurredAt);
+        return Number.isFinite(anchor) && now.getTime() - anchor >= delayMs;
+      })
+      .sort((left, right) => Date.parse(left.evidence[0]!.occurredAt) - Date.parse(right.evidence[0]!.occurredAt));
+    if (!due.length) return null;
+    const firedKey = `observation_digest:${due.map((item) => item.id).sort().join(",")}`;
+    if (!force && rule.lastFiredKey === firedKey) return null;
+    const summary = due
+      .slice(0, 5)
+      .map((item) => `${observationTime(item.evidence[0]!).slice(11, 16)} ${item.evidence[0]!.data?.sound === "cry" ? "疑似哭声" : "环境声响"}`)
+      .join("、");
+    const extra = due.length > 5 ? `等共 ${due.length} 段` : "";
+    return {
+      firedKey,
+      text: `${name}有 ${due.length} 段设备观察待核对：${summary}${extra}。打开「今天 → 设备观察」可一键标为醒来、喂奶、换尿布、哭闹备注或关联已有手记。`,
+      cards: due.slice(0, 5).map((item) => ({
+        kind: "note",
+        title: `${observationTime(item.evidence[0]!).replace("T", " ")} · ${item.evidence[0]!.data?.sound === "cry" ? "疑似哭声" : "环境声响"}`,
+        detail: `${item.evidence.length} 次信号${item.room ? ` · ${item.room}` : ""}`,
+      })),
+    };
+  }
+
   return null;
 }
 
@@ -305,6 +349,7 @@ export async function runProactiveTick(
   deps: {
     botStore: BotStore;
     loadData: () => BotDataSnapshot;
+    pendingObservations?: (babyId: string) => ObservationCandidate[];
     channels?: BotChannelAdapter[];
   },
   now = new Date(),
@@ -320,6 +365,7 @@ async function executeProactiveTick(
   deps: {
     botStore: BotStore;
     loadData: () => BotDataSnapshot;
+    pendingObservations?: (babyId: string) => ObservationCandidate[];
     channels?: BotChannelAdapter[];
   },
   now: Date,
@@ -338,6 +384,9 @@ async function executeProactiveTick(
     const includeUnscoped = babyId === defaultId;
     const entries = data.entries.filter((e) => e.babyId === babyId || (includeUnscoped && !e.babyId));
     const vaccinations = data.vaccinations.filter((v) => v.babyId === babyId || (includeUnscoped && !v.babyId));
+    const observations = deps.pendingObservations
+      ? deps.pendingObservations(babyId).filter((item) => item.babyId === babyId || (includeUnscoped && item.babyId === null))
+      : undefined;
     const rules = mergedRulesForBaby(deps.botStore, babyId);
 
     for (const rule of rules) {
@@ -353,6 +402,7 @@ async function executeProactiveTick(
         profile,
         entries,
         vaccinations,
+        observations,
         now,
         force: options.force,
       });

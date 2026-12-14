@@ -17,7 +17,9 @@ import { join } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { handleMcp, type McpData } from "./mcp.ts";
+import { listCandidates } from "./observations/candidates.ts";
 import { createObservationRouter } from "./observations/routes.ts";
+import { openObservationStore } from "./observations/store.ts";
 import { createWebPush } from "./bot/push.ts";
 import { dispatchWebPush } from "./bot/channel.ts";
 import {
@@ -564,6 +566,7 @@ export function createHandler({
     botStore: activeBotStore,
     loadData: store.botData,
     pushRecords: pushBotRecords,
+    pendingObservations: (babyId) => observations.listPending(babyId),
     clock,
     readJsonBody: (req) => readJsonBody(req, MAX_BODY),
     send,
@@ -656,8 +659,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     void deliver();
     setInterval(deliver, 30_000).unref();
   }
+  const obsStore = openObservationStore(store.db);
+  const pendingObservations = (babyId: string) =>
+    listCandidates(obsStore, babyId).filter((item) => item.status === "pending" && item.evidence.length > 0);
   setInterval(() => {
-    void runProactiveTick({ botStore, loadData: store.botData }, new Date()).catch(
+    void runProactiveTick({ botStore, loadData: store.botData, pendingObservations }, new Date()).catch(
       (error) => console.error(error instanceof Error ? error.message : error),
     );
   }, 5 * 60_000).unref();

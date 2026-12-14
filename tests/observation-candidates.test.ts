@@ -163,9 +163,60 @@ test("声音只能确认结束正在进行的睡眠，已结束不能产生第�
     await h.call("/sync/observations", "POST", h.event(), token);
     const item = (await h.call("/sync/observations/candidates")).body.candidates[0];
     const path = `/sync/observations/candidates/${item.id}/resolve`;
-    assert.equal((await h.call(path, "POST", { version: 1, operationId: "bad-kind", decision: "accept", care: { kind: "feeding", amountMl: 90 } })).status, 400);
+    assert.equal((await h.call(path, "POST", { version: 1, operationId: "bad-kind", decision: "accept", care: { kind: "temperature", temperatureC: 37.5 } })).status, 400);
+    assert.equal((await h.call(path, "POST", { version: 1, operationId: "bad-ml", decision: "accept", care: { kind: "feeding", amountMl: 5000 } })).status, 400);
+    assert.equal((await h.call(path, "POST", { version: 1, operationId: "bad-note", decision: "accept", care: { kind: "note", sourceText: "   " } })).status, 400);
     assert.equal((await h.call(path, "POST", { version: 1, operationId: "no-sleep", decision: "accept", care: { kind: "sleep", sleepState: "awake", sourceText: "" } })).status, 409);
     assert.equal(h.store.botData().entries.length, 1);
+  } finally { await h.close(); }
+});
+
+test("声音候选支持落账为喂奶、换尿布或哭闹备注，防重复且支持无损撤销", async () => {
+  const h = await observationHarness();
+  try {
+    const { token } = await h.pair();
+    await h.call("/sync/observations", "POST", { ...h.event("cry-feed"), occurredAt: "2026-12-12T10:00:00Z" }, token);
+    await h.call("/sync/observations", "POST", { ...h.event("cry-diaper"), occurredAt: "2026-12-12T10:30:00Z" }, token);
+    await h.call("/sync/observations", "POST", { ...h.event("cry-note"), occurredAt: "2026-12-12T11:00:00Z" }, token);
+    const list = (await h.call("/sync/observations/candidates")).body.candidates as Array<{ id: string; version: number; evidence: Array<{ occurredAt: string }> }>;
+    const byTime = new Map(list.map((c) => [c.evidence[0]!.occurredAt, c]));
+
+    const feedItem = byTime.get("2026-12-12T10:00:00Z")!;
+    const feedRes = await h.call(`/sync/observations/candidates/${feedItem.id}/resolve`, "POST", {
+      version: feedItem.version, operationId: "feed-1", decision: "accept",
+      care: { kind: "feeding", feedingMethod: "bottle-formula", amountMl: 120, sourceText: "饿了喝奶" },
+    });
+    assert.equal(feedRes.status, 200);
+    const feedEntry = h.store.botData().entries.find((e) => e.id === feedRes.body.candidate.recordId);
+    assert.equal(feedEntry?.care?.kind, "feeding");
+    assert.equal(feedEntry?.care?.amountMl, 120);
+
+    const diaperItem = byTime.get("2026-12-12T10:30:00Z")!;
+    const diaperRes = await h.call(`/sync/observations/candidates/${diaperItem.id}/resolve`, "POST", {
+      version: diaperItem.version, operationId: "diaper-1", decision: "accept",
+      care: { kind: "diaper", diaper: "dirty", sourceText: "拉粑粑" },
+    });
+    assert.equal(diaperRes.status, 200);
+    const diaperEntry = h.store.botData().entries.find((e) => e.id === diaperRes.body.candidate.recordId);
+    assert.equal(diaperEntry?.care?.kind, "diaper");
+    assert.equal(diaperEntry?.care?.diaper, "dirty");
+
+    const noteItem = byTime.get("2026-12-12T11:00:00Z")!;
+    const noteRes = await h.call(`/sync/observations/candidates/${noteItem.id}/resolve`, "POST", {
+      version: noteItem.version, operationId: "note-1", decision: "accept",
+      care: { kind: "note", sourceText: "肠胀气" },
+    });
+    assert.equal(noteRes.status, 200);
+    const noteEntry = h.store.botData().entries.find((e) => e.id === noteRes.body.candidate.recordId);
+    assert.equal(noteEntry?.care?.kind, "note");
+    assert.equal(noteEntry?.note, "肠胀气");
+
+    const undone = await h.call(`/sync/observations/candidates/${feedItem.id}/resolve`, "POST", {
+      version: feedRes.body.candidate.version, operationId: "feed-undo", decision: "undo",
+    });
+    assert.equal(undone.status, 200);
+    assert.equal(h.store.botData().entries.some((e) => e.id === feedRes.body.candidate.recordId), false);
+    assert.equal(h.store.botData().entries.length, 2);
   } finally { await h.close(); }
 });
 

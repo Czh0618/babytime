@@ -1,13 +1,18 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { AudioLines, RefreshCw } from "@lucide/vue";
+import { AudioLines, Link2, RefreshCw } from "@lucide/vue";
 import { describeCare } from "../domain/care-records";
+import type { CareObservation, FeedingMethod } from "../domain/care-types";
 import { createId } from "../domain/id";
 import { eventLocalTime, nearbyEntries, observationTime, reviewRequest } from "../domain/observation-review";
 import type { ObservationCandidate, ObservationDecision, ObservationDevice } from "../domain/observations";
+import { ongoingSleep } from "../domain/sleep";
 import { SyncApiError, syncApiRequest, syncState } from "../lib/sync-service";
 import { useObservationLive } from "../lib/observation-live";
 import type { BabyProfile, GrowthEntry } from "../types";
+
+type ReasonMode = "sleep" | "feeding" | "diaper" | "note";
+type DiaperKind = "dirty" | "wet" | "mixed";
 
 const props = defineProps<{
   babyId: string;
@@ -15,11 +20,19 @@ const props = defineProps<{
   entries: GrowthEntry[];
   sync: () => Promise<void>;
 }>();
+
+const NOTE_PRESETS = ["闹觉", "求抱抱", "肠胀气", "吐奶", "哭闹安抚"] as const;
 const devices = ref<ObservationDevice[]>([]);
 const items = ref<ObservationCandidate[]>([]);
 const selectedId = ref("");
 const target = ref("");
 const time = ref("");
+const mode = ref<ReasonMode>("feeding");
+const feedingMethod = ref<FeedingMethod>("bottle-formula");
+const amountMl = ref("");
+const feedingMinutes = ref("");
+const diaperKind = ref<DiaperKind>("dirty");
+const noteText = ref("哭闹安抚");
 const loading = ref(false);
 const saving = ref(false);
 const error = ref("");
@@ -30,16 +43,58 @@ const history = computed(() => items.value.filter(item =>
   ["accepted", "merged", "ignored"].includes(item.status) && item.evidence.length));
 const current = computed(() => pending.value.find(item => item.id === selectedId.value) ?? pending.value[0]);
 const evidence = computed(() => current.value?.evidence[0]);
-const device = computed(() => devices.value.find(item => item.id === evidence.value?.deviceId));
-const nearby = computed(() => nearbyEntries(props.entries, target.value, time.value));
+const deviceName = (item: ObservationCandidate) =>
+  devices.value.find(device => device.id === item.evidence[0]?.deviceId)?.name || "设备";
 const relevantDevices = computed(() => devices.value.filter(device =>
   device.status === "active" && (!device.babyId || device.babyId === props.babyId)));
 const gaps = computed(() => relevantDevices.value.flatMap(device => device.gaps.map(gap => ({ ...gap, name: device.name })))
   .sort((left, right) => Date.parse(right.to) - Date.parse(left.to)).slice(0, 3));
-const statusText = { accepted: "已确认醒来", merged: "已关联手记", ignored: "已忽略", pending: "待核对", undone: "已撤销", expired: "已过期" };
+const statusText = { accepted: "已确认记录", merged: "已关联手记", ignored: "已忽略", pending: "待核对", undone: "已撤销", expired: "已过期" };
 const stamp = (item: ObservationCandidate) => observationTime(item.evidence[0]!).replace("T", " ");
 const sound = (item: ObservationCandidate) => item.evidence[0]?.data?.sound === "cry" ? "疑似哭声" : "环境声响";
 const babyName = computed(() => props.profiles.find(baby => baby.id === target.value)?.name || "所选宝宝");
+
+function hasOngoingSleepAt(babyId: string, localTime: string) {
+  if (!babyId || !localTime) return false;
+  const scoped = props.entries
+    .filter(entry => !entry.demo && entry.babyId === babyId)
+    .map(entry => ({ ...entry, capturedAt: `${entry.capturedAt}:00Z` }));
+  return Boolean(ongoingSleep(scoped, new Date(`${localTime}:00Z`)));
+}
+
+function quickMatch(item: ObservationCandidate): GrowthEntry | undefined {
+  const baby = item.babyId ?? props.babyId;
+  if (!baby || !item.evidence.length) return undefined;
+  return nearbyEntries(props.entries, baby, observationTime(item.evidence[0]!), 20)
+    .find(entry => Boolean(entry.updatedAt));
+}
+
+const matchedPairs = computed(() => pending.value
+  .map(item => ({ item, entry: quickMatch(item) }))
+  .filter((pair): pair is { item: ObservationCandidate; entry: GrowthEntry } => Boolean(pair.entry)));
+
+const nearby = computed(() => nearbyEntries(props.entries, target.value, time.value, 30));
+const canWake = computed(() => hasOngoingSleepAt(target.value, time.value));
+const primaryLabel = computed(() => {
+  const prefix = current.value?.babyId && current.value.babyId !== target.value ? `改为${babyName.value}并` : "";
+  if (mode.value === "sleep") return `${prefix}确认醒来`;
+  if (mode.value === "feeding") return `${prefix}记喂奶`;
+  if (mode.value === "diaper") return `${prefix}记换尿布`;
+  return `${prefix}记哭闹备注`;
+});
+const canSubmit = computed(() => {
+  if (busy.value || !time.value || !target.value) return false;
+  if (mode.value === "sleep") return canWake.value;
+  if (mode.value === "note") return Boolean(noteText.value.trim());
+  if (mode.value === "feeding") {
+    const ml = amountMl.value === "" ? undefined : Number(amountMl.value);
+    const min = feedingMinutes.value === "" ? undefined : Number(feedingMinutes.value);
+    if (ml !== undefined && (!Number.isFinite(ml) || ml < 1 || ml > 1000)) return false;
+    if (min !== undefined && (!Number.isFinite(min) || min < 1 || min > 240)) return false;
+  }
+  return true;
+});
+
 let disposed = false;
 let refreshPending = false;
 let retry: { key: string; operationId: string } | undefined;
@@ -48,11 +103,45 @@ const revisions = computed(() => live.snapshot.value === null ? null : JSON.stri
   live.snapshot.value.devices.map(device => [device.id, device.revision] as const).sort(([left], [right]) => left.localeCompare(right)),
 ));
 
+function syncFormToCurrent() {
+  const item = current.value;
+  if (!item || !item.evidence.length) return;
+  const nextBaby = item.babyId ?? props.babyId;
+  const nextTime = observationTime(item.evidence[0]!);
+  target.value = nextBaby;
+  time.value = nextTime;
+  mode.value = hasOngoingSleepAt(nextBaby, nextTime) ? "sleep" : "feeding";
+  amountMl.value = "";
+  feedingMinutes.value = "";
+  diaperKind.value = "dirty";
+  noteText.value = "哭闹安抚";
+}
+
 watch(() => current.value?.id, (id, old) => {
   if (id === old) return;
-  target.value = current.value?.babyId ?? "";
-  time.value = evidence.value ? observationTime(evidence.value) : "";
+  syncFormToCurrent();
 });
+
+function buildCare(): CareObservation {
+  if (mode.value === "sleep") {
+    return { kind: "sleep", sleepState: "awake", sourceText: "家长核对设备观察后确认醒来" };
+  }
+  if (mode.value === "feeding") {
+    const ml = amountMl.value === "" ? undefined : Number(amountMl.value);
+    const min = feedingMinutes.value === "" ? undefined : Number(feedingMinutes.value);
+    return {
+      kind: "feeding",
+      feedingMethod: feedingMethod.value,
+      ...(ml !== undefined ? { amountMl: ml } : {}),
+      ...(min !== undefined ? { durationMinutes: min } : {}),
+      sourceText: "家长核对设备观察后记录喂奶",
+    };
+  }
+  if (mode.value === "diaper") {
+    return { kind: "diaper", diaper: diaperKind.value, sourceText: "家长核对设备观察后记录换尿布" };
+  }
+  return { kind: "note", sourceText: noteText.value.trim() };
+}
 
 async function refresh() {
   if (disposed || document.hidden || !navigator.onLine) return;
@@ -73,7 +162,10 @@ async function refresh() {
     }
     const path = `/sync/observations/candidates?babyId=${encodeURIComponent(props.babyId)}`;
     const response = await syncApiRequest<{ candidates: ObservationCandidate[] }>("GET", path);
-    if (!disposed) items.value = response.candidates;
+    if (!disposed) {
+      items.value = response.candidates;
+      if (current.value && !time.value) syncFormToCurrent();
+    }
   } catch (cause) {
     if (devices.value.length || !(cause instanceof SyncApiError)) {
       error.value = cause instanceof Error ? cause.message : "设备观察刷新失败。";
@@ -84,6 +176,25 @@ async function refresh() {
   }
 }
 
+async function resolveOne(
+  item: ObservationCandidate,
+  decision: ObservationDecision,
+  babyId: string,
+  capturedAt: string,
+  entry?: GrowthEntry,
+  care?: CareObservation,
+) {
+  const request = reviewRequest(item, decision, babyId, capturedAt, "", entry, care);
+  const key = JSON.stringify([item.id, request]);
+  if (retry?.key !== key) retry = { key, operationId: createId() };
+  request.operationId = retry.operationId;
+  const result = await syncApiRequest<{ candidate: ObservationCandidate; syncNow: number | null }>(
+    "POST", `/sync/observations/candidates/${encodeURIComponent(item.id)}/resolve`, request,
+  );
+  retry = undefined;
+  return result;
+}
+
 async function decide(item: ObservationCandidate, decision: ObservationDecision, entry?: GrowthEntry) {
   if (busy.value || disposed) return;
   error.value = "";
@@ -91,15 +202,12 @@ async function decide(item: ObservationCandidate, decision: ObservationDecision,
   saving.value = true;
   let reload = false;
   try {
-    const request = reviewRequest(item, decision, target.value, time.value, "", entry);
-    const key = JSON.stringify([item.id, request]);
-    if (retry?.key !== key) retry = { key, operationId: createId() };
-    request.operationId = retry.operationId;
-    const result = await syncApiRequest<{ candidate: ObservationCandidate; syncNow: number | null }>(
-      "POST", `/sync/observations/candidates/${encodeURIComponent(item.id)}/resolve`, request,
-    );
+    const isCurrent = item.id === current.value?.id;
+    const baby = entry?.babyId ?? (isCurrent ? target.value : (item.babyId ?? props.babyId));
+    const at = isCurrent ? time.value : (item.evidence[0] ? observationTime(item.evidence[0]) : "");
+    const care = decision === "accept" || decision === "adjust" ? buildCare() : undefined;
+    const result = await resolveOne(item, decision, baby, at, entry, care);
     if (disposed) return;
-    retry = undefined;
     items.value = items.value.map(other => other.id === item.id ? result.candidate : other);
     info.value = statusText[result.candidate.status];
     if (result.syncNow !== null) {
@@ -116,14 +224,55 @@ async function decide(item: ObservationCandidate, decision: ObservationDecision,
   }
 }
 
+async function batchLinkMatched() {
+  if (busy.value || disposed || !matchedPairs.value.length) return;
+  error.value = "";
+  info.value = "";
+  saving.value = true;
+  let linked = 0;
+  try {
+    for (const { item, entry } of matchedPairs.value) {
+      const result = await resolveOne(item, "merge", entry.babyId ?? props.babyId, observationTime(item.evidence[0]!), entry);
+      if (disposed) return;
+      items.value = items.value.map(other => other.id === item.id ? result.candidate : other);
+      linked++;
+    }
+    info.value = `已一键关联 ${linked} 段观察到对应手记。`;
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : "批量关联中断，请刷新后检查。";
+  } finally {
+    saving.value = false;
+    await refresh();
+  }
+}
+
+async function batchIgnoreAll() {
+  if (busy.value || disposed || pending.value.length < 2) return;
+  if (!window.confirm(`确定忽略全部 ${pending.value.length} 段待核对观察？后续仍可在「已处理的观察」里逐条撤销。`)) return;
+  error.value = "";
+  info.value = "";
+  saving.value = true;
+  let ignored = 0;
+  try {
+    for (const item of [...pending.value]) {
+      const result = await resolveOne(item, "ignore", "", "");
+      if (disposed) return;
+      items.value = items.value.map(other => other.id === item.id ? result.candidate : other);
+      ignored++;
+    }
+    info.value = `已批量忽略 ${ignored} 段待核对观察。`;
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : "批量忽略中断，请刷新后检查。";
+  } finally {
+    saving.value = false;
+    await refresh();
+  }
+}
+
 watch(revisions, value => { if (value !== null) void refresh(); });
 watch(live.connected, value => { if (value && refreshPending) void refresh(); });
-onMounted(() => {
-  void refresh();
-});
-onBeforeUnmount(() => {
-  disposed = true;
-});
+onMounted(() => { void refresh(); });
+onBeforeUnmount(() => { disposed = true; });
 </script>
 
 <template>
@@ -136,45 +285,142 @@ onBeforeUnmount(() => {
     </header>
     <p v-if="error" role="alert" class="form-error">{{ error }}</p>
     <p v-if="info" role="status">{{ info }}</p>
-    <article v-if="current && evidence">
-      <label v-if="pending.length > 1">核对时段
-        <select :value="current.id" :disabled="busy" @change="selectedId = ($event.target as HTMLSelectElement).value">
-          <option v-for="item in pending" :key="item.id" :value="item.id">{{ stamp(item) }} · {{ sound(item) }}{{ item.room ? ` · ${item.room}` : "" }}</option>
-        </select>
-      </label>
-      <strong>{{ stamp(current) }} · {{ sound(current) }}</strong>
-      <small>{{ device?.name || '设备' }}{{ current.room ? ` · ${current.room}` : '' }} · {{ evidence.timeZone }} · 尚未计入夜醒</small>
-      <details>
-        <summary>查看 {{ current.evidence.length }} 次信号</summary>
-        <p v-for="signal in current.evidence" :key="signal.id">
-          发生于 {{ observationTime(signal).replace("T", " ") }} · 收到于 {{ eventLocalTime(signal.receivedAt, signal.timeZone).replace("T", " ") }}
-        </p>
-      </details>
-      <div class="fields">
-        <label>宝宝
-          <select v-model="target" :disabled="busy">
-            <option value="" disabled>选择宝宝</option>
-            <option v-for="baby in profiles" :key="baby.id" :value="baby.id">{{ baby.name || '未命名宝宝' }}</option>
-          </select>
-        </label>
-        <label>醒来时间<input v-model="time" type="datetime-local" :disabled="busy" /></label>
-      </div>
-      <p v-if="target">确认后将结束{{ babyName }}当时进行中的睡眠。</p>
-      <div v-if="nearby.length" class="related">
-        <small>前后 30 分钟内的记录 · 关联不会新增记录</small>
-        <div v-for="entry in nearby" :key="entry.id" class="row">
-          <span>{{ entry.capturedAt.slice(11, 16) }} {{ describeCare(entry.care!) }}</span>
-          <button v-if="!current.babyId || target === current.babyId" type="button" class="button button-ghost"
-            :disabled="busy || !entry.updatedAt" @click="decide(current, 'merge', entry)">关联这条</button>
+
+    <div v-if="matchedPairs.length > 1 || pending.length > 1" class="batch-bar">
+      <button v-if="matchedPairs.length > 1" type="button" class="button button-primary" :disabled="busy" @click="batchLinkMatched">
+        <Link2 :size="15" aria-hidden="true" /> 一键关联已匹配（{{ matchedPairs.length }} 段）
+      </button>
+      <button v-if="pending.length > 1" type="button" class="button button-ghost" :disabled="busy" @click="batchIgnoreAll">
+        全部忽略（{{ pending.length }} 段）
+      </button>
+    </div>
+
+    <div v-if="pending.length" class="period-list">
+      <article v-for="item in pending" :key="item.id" class="period-card" :class="{ active: current?.id === item.id }">
+        <div class="period-head">
+          <div class="period-meta">
+            <strong>{{ stamp(item) }} · {{ sound(item) }}</strong>
+            <small>
+              {{ deviceName(item) }}{{ item.room ? ` · ${item.room}` : '' }} ·
+              {{ item.evidence.length > 1 ? `${item.evidence.length} 次持续信号` : '1 次短暂信号' }}
+            </small>
+          </div>
+          <button
+            v-if="pending.length > 1"
+            type="button"
+            class="button button-ghost"
+            :disabled="busy"
+            @click="selectedId = item.id"
+          >
+            {{ current?.id === item.id ? "当前处理" : "展开处理" }}
+          </button>
         </div>
-      </div>
-      <div class="row">
-        <button type="button" class="button button-primary" :disabled="busy || !time || !target" @click="decide(current, 'accept')">
-          {{ current.babyId && current.babyId !== target ? `改为${babyName}并确认` : "确认醒来" }}
-        </button>
-        <button type="button" class="button button-secondary" :disabled="busy" @click="decide(current, 'ignore')">忽略这段</button>
-      </div>
-    </article>
+
+        <div v-if="quickMatch(item)" class="match-highlight">
+          <span>
+            <Link2 :size="14" aria-hidden="true" />
+            前后 20 分钟已记：<strong>{{ quickMatch(item)!.capturedAt.slice(11, 16) }} {{ describeCare(quickMatch(item)!.care!) }}</strong>
+          </span>
+          <button
+            type="button"
+            class="button button-primary"
+            :disabled="busy"
+            @click="decide(item, 'merge', quickMatch(item)!)"
+          >
+            一键关联
+          </button>
+        </div>
+
+        <template v-if="current?.id === item.id && evidence">
+          <details>
+            <summary>查看 {{ current.evidence.length }} 次信号</summary>
+            <p v-for="signal in current.evidence" :key="signal.id">
+              发生于 {{ observationTime(signal).replace("T", " ") }} · 收到于 {{ eventLocalTime(signal.receivedAt, signal.timeZone).replace("T", " ") }}
+            </p>
+          </details>
+
+          <div class="reason-tabs" role="radiogroup" aria-label="核对原因">
+            <button type="button" class="chip" :class="{ selected: mode === 'sleep' }" :aria-pressed="mode === 'sleep'" @click="mode = 'sleep'">
+              醒来{{ canWake ? " · 推荐" : "" }}
+            </button>
+            <button type="button" class="chip" :class="{ selected: mode === 'feeding' }" :aria-pressed="mode === 'feeding'" @click="mode = 'feeding'">
+              喂奶
+            </button>
+            <button type="button" class="chip" :class="{ selected: mode === 'diaper' }" :aria-pressed="mode === 'diaper'" @click="mode = 'diaper'">
+              换尿布
+            </button>
+            <button type="button" class="chip" :class="{ selected: mode === 'note' }" :aria-pressed="mode === 'note'" @click="mode = 'note'">
+              哭闹备注
+            </button>
+          </div>
+
+          <div class="fields">
+            <label>宝宝
+              <select v-model="target" :disabled="busy">
+                <option value="" disabled>选择宝宝</option>
+                <option v-for="baby in profiles" :key="baby.id" :value="baby.id">{{ baby.name || '未命名宝宝' }}</option>
+              </select>
+            </label>
+            <label>发生时间<input v-model="time" type="datetime-local" :disabled="busy" /></label>
+          </div>
+
+          <p v-if="mode === 'sleep' && canWake">确认后将结束{{ babyName }}当时进行中的睡眠。</p>
+          <p v-else-if="mode === 'sleep'" class="hint-warn">{{ babyName }}此时无进行中的睡眠，可改选「喂奶」「换尿布」「哭闹备注」或直接关联上方手记。</p>
+
+          <div v-else-if="mode === 'feeding'" class="fields">
+            <label>喂养方式
+              <select v-model="feedingMethod" :disabled="busy">
+                <option value="bottle-formula">配方奶</option>
+                <option value="bottle-breastmilk">瓶喂母乳</option>
+                <option value="breast">亲喂</option>
+                <option value="solid">辅食</option>
+              </select>
+            </label>
+            <label v-if="feedingMethod === 'breast'">时长（分钟，可选）
+              <input v-model="feedingMinutes" type="number" min="1" max="240" step="1" placeholder="例如：15" :disabled="busy" />
+            </label>
+            <label v-else>奶量（ml，可选）
+              <input v-model="amountMl" type="number" min="1" max="1000" step="5" placeholder="例如：120" :disabled="busy" />
+            </label>
+          </div>
+
+          <div v-else-if="mode === 'diaper'" class="reason-tabs" role="radiogroup" aria-label="尿布情况">
+            <button type="button" class="chip" :class="{ selected: diaperKind === 'dirty' }" @click="diaperKind = 'dirty'">大便</button>
+            <button type="button" class="chip" :class="{ selected: diaperKind === 'wet' }" @click="diaperKind = 'wet'">小便</button>
+            <button type="button" class="chip" :class="{ selected: diaperKind === 'mixed' }" @click="diaperKind = 'mixed'">大小便都有</button>
+          </div>
+
+          <div v-else class="note-editor">
+            <div class="reason-tabs">
+              <button v-for="preset in NOTE_PRESETS" :key="preset" type="button" class="chip" :class="{ selected: noteText === preset }" @click="noteText = preset">
+                {{ preset }}
+              </button>
+            </div>
+            <label>备注内容
+              <input v-model="noteText" type="text" maxlength="200" placeholder="例如：闹觉安抚、肠胀气" :disabled="busy" />
+            </label>
+          </div>
+
+          <div v-if="nearby.length" class="related">
+            <small>前后 30 分钟内的手记 · 关联不会新增重复记录</small>
+            <div v-for="entry in nearby" :key="entry.id" class="row">
+              <span>{{ entry.capturedAt.slice(11, 16) }} {{ describeCare(entry.care!) }}</span>
+              <button v-if="!current.babyId || target === current.babyId" type="button" class="button button-ghost"
+                :disabled="busy || !entry.updatedAt" @click="decide(current, 'merge', entry)">关联这条</button>
+            </div>
+          </div>
+
+          <div class="row">
+            <button type="button" class="button button-primary" :disabled="!canSubmit" @click="decide(current, 'accept')">
+              {{ primaryLabel }}
+            </button>
+            <button type="button" class="button button-secondary" :disabled="busy" @click="decide(current, 'ignore')">忽略这段</button>
+          </div>
+        </template>
+      </article>
+      <small>夜里没空处理也没关系：记录会保留在云端，白天超过 20 分钟自动归入家庭待办，夜间免打扰结束后合并提醒。</small>
+    </div>
+
     <small v-if="relevantDevices.some(item => item.coverage === 'unknown')">部分设备没有心跳数据，无法确认持续在线。</small>
     <small v-for="gap in gaps" :key="gap.name + gap.from">
       {{ gap.name }} · {{ new Date(gap.from).toLocaleString() }} 至 {{ new Date(gap.to).toLocaleString() }} 缺少心跳
@@ -190,7 +436,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.observation-inbox, article, label, .related {
+.observation-inbox, .period-list, .period-card, label, .related, .note-editor {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 8px;
@@ -198,17 +444,23 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 .observation-inbox { margin: 12px 0; padding: 10px 16px 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 20px; }
-header, .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+header, .row, .batch-bar, .period-head, .reason-tabs, .match-highlight { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 header svg, summary { color: var(--accent); }
 header span, small, label { font-size: 13px; color: var(--muted); }
 header button { margin-left: auto; }
+.period-meta { display: grid; gap: 2px; flex: 1 1 160px; min-width: 0; }
 .row span { flex: 1 1 145px; }
-article { padding: 14px; background: var(--care-sleep-bg); color: var(--care-sleep-ink); border-radius: 14px; }
-article small, article label, article summary { color: inherit; }
+.period-card { padding: 14px; background: var(--care-sleep-bg); color: var(--care-sleep-ink); border-radius: 14px; }
+.period-card small, .period-card label, .period-card summary { color: inherit; }
+.match-highlight { padding: 10px 12px; border-radius: 12px; background: var(--surface); color: var(--ink); border: 2px solid var(--accent); justify-content: space-between; }
+.match-highlight span { display: inline-flex; align-items: center; gap: 6px; flex: 1 1 180px; font-size: 13px; flex-wrap: wrap; }
+.chip { min-height: 38px; padding: 6px 12px; border-radius: 999px; border: 1px solid color-mix(in srgb, currentColor 25%, transparent); background: var(--surface); color: var(--ink); font: inherit; font-size: 13px; cursor: pointer; }
+.chip.selected { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+.hint-warn { font-size: 13px; opacity: 0.9; }
 summary { cursor: pointer; min-height: 44px; padding: 11px 0; }
 p, .row, summary { font-size: 14px; margin: 0; }
 .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr)); gap: 10px; }
-input, select { min-height: 44px; width: 100%; min-width: 0; font-size: 16px; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 6px; }
+input, select { min-height: 44px; width: 100%; min-width: 0; font-size: 16px; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 6px 8px; }
 .related { padding: 10px; background: var(--surface); color: var(--ink); border-radius: 12px; }
 .button { min-height: 44px; max-width: 100%; white-space: normal; }
 </style>

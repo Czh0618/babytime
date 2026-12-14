@@ -212,5 +212,7 @@ export function createObservationRouter(deps: ObservationRouterDeps) {
       throw error;
     }
   }
-  return { handle, reset: store.reset, reconcileProfiles, purge: store.purge };
+  const listPending = (babyId?: string) =>
+    listCandidates(store, babyId).filter((item) => item.status === "pending" && item.evidence.length > 0);
+  return { handle, reset: store.reset, reconcileProfiles, purge: store.purge, listPending };
 }

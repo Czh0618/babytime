@@ -241,3 +241,44 @@ test("并发巡检不重复推送，且单通道异常不阻断其他通道", as
   assert.equal(normalized.quietEnd, "06:30");
   store.close();
 });
+
+test("待核对设备观察超过延迟时长后归入家庭待办，夜间免打扰静默并在早晨合并提醒", async () => {
+  const store = openStore(":memory:");
+  const botStore = openBotStore(store.db);
+  store.push({
+    deviceId: "dev-1",
+    singletons: { profiles: [{ id: "b1", name: "团子", birthDate: "2026-08-01" }] },
+  });
+  for (const rule of PROACTIVE_RULE_DEFINITIONS) {
+    if (rule.ruleKind !== "observation_digest") botStore.upsertRule("b1", rule.ruleKind, false, rule.defaultConfig);
+  }
+  const makePending = (id: string, occurredAt: string, receivedAt: string) => ({
+    id, babyId: "b1", room: null, version: 1, status: "pending" as const, recordId: null,
+    evidence: [{ id: `ev-${id}`, deviceId: "d1", eventId: `e-${id}`, bindingVersion: 1, kind: "sound" as const,
+      occurredAt, receivedAt, timeZone: "Asia/Shanghai", data: { sound: "cry" as const } }],
+  });
+  const overnight = [
+    makePending("c1", "2026-12-13T18:13:00Z", "2026-12-13T18:13:05Z"),
+    makePending("c2", "2026-12-13T21:08:00Z", "2026-12-13T21:08:05Z"),
+  ];
+  const deps = { botStore, loadData: store.botData, pendingObservations: () => overnight };
+  assert.equal((await runProactiveTick(deps, new Date(2026, 11, 14, 2, 40))).length, 0);
+
+  const morning = await runProactiveTick(deps, new Date(2026, 11, 14, 7, 5));
+  assert.equal(morning.length, 1);
+  assert.equal(morning[0]!.meta.ruleKind, "observation_digest");
+  assert.match(morning[0]!.content, /2 段设备观察待核对/);
+  assert.match(morning[0]!.content, /02:13 疑似哭声/);
+  assert.match(morning[0]!.content, /05:08 疑似哭声/);
+  assert.equal(morning[0]!.cards.length, 2);
+  assert.equal((await runProactiveTick(deps, new Date(2026, 11, 14, 7, 10))).length, 0);
+
+  const dayStart = new Date(2026, 11, 14, 14, 0);
+  const daytime = [makePending("c3", dayStart.toISOString(), dayStart.toISOString())];
+  const dayDeps = { botStore, loadData: store.botData, pendingObservations: () => daytime };
+  assert.equal((await runProactiveTick(dayDeps, new Date(dayStart.getTime() + 10 * 60_000))).length, 0);
+  const after20 = await runProactiveTick(dayDeps, new Date(dayStart.getTime() + 20 * 60_000));
+  assert.equal(after20.length, 1);
+  assert.match(after20[0]!.content, /1 段设备观察待核对/);
+  store.close();
+});
