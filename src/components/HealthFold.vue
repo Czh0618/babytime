@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { ref } from "vue";
+
 /**
  * 健康页的统一折叠卡片：每张功能卡默认收起，只露标题 + 一句状态，
  * 点标题展开内容。不持久化展开状态，回到健康页时重新收起，避免页面越用越乱。
@@ -15,10 +17,22 @@ withDefaults(
   }>(),
   { hint: "", badge: "", attention: false },
 );
+
+const foldEl = ref<HTMLDetailsElement | null>(null);
+
+function open(scroll = false) {
+  if (!foldEl.value) return;
+  foldEl.value.open = true;
+  if (scroll) {
+    foldEl.value.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+}
+
+defineExpose({ open });
 </script>
 
 <template>
-  <details class="health-fold" :class="{ attention }">
+  <details class="health-fold" ref="foldEl" :class="{ attention }">
     <summary class="fold-summary">
       <span class="fold-title">{{ title }}</span>
       <span v-if="badge" class="fold-badge">{{ badge }}</span>

@@ -462,6 +462,7 @@ function queryHealthSchedule(context: BotToolContext): ToolOutcome {
       overdue: vTasks.filter((t) => t.status === "overdue").slice(0, 8),
       dueSoon: vTasks.filter((t) => t.status === "due-soon").slice(0, 8),
       doneCount: vTasks.filter((t) => t.status === "done").length,
+      substitutedCount: vTasks.filter((t) => t.status === "substituted").length,
     },
     healthChecks: {
       overdue: hTasks

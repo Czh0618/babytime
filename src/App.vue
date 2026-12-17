@@ -81,7 +81,13 @@ import {
   initializePersistenceStatus,
 } from "./lib/persistence";
 import { shouldRemindBackup } from "./domain/backup-reminder";
-import { defaultVaccinePlan, type VaccineTask } from "./domain/vaccines";
+import {
+  defaultVaccinePlan,
+  recordsForPaid,
+  unlinkRecordFromPlan,
+  type VaccineTask,
+} from "./domain/vaccines";
+import { matchPaidVaccine, paidVaccineLabel } from "./data/vaccines-paid";
 import { measurementDraft } from "./domain/growth";
 import { toggleMilestone } from "./domain/milestones";
 import { buildVaccineIcs, icsFileName } from "./lib/ics";
@@ -804,18 +810,57 @@ function addVaccination(record: Omit<VaccinationRecord, "id" | "createdAt">) {
 function removeVaccination(id: string) {
   const record = (workspace.value.vaccinations ?? []).find((item) => item.id === id);
   const linked = record ? findLinkedVaccinationEntry(record, workspace.value.entries) : undefined;
-  if (!linked) {
-    void perform(() => model.removeVaccination(id), "已撤销这剂接种记录。");
+  if (linked) {
+    openConfirm({
+      title: "撤销这剂接种记录？",
+      description: "这剂接种来自记录录入，是否一并删除时间轴里对应的记录？",
+      confirmLabel: "确认撤销",
+      success: "已撤销这剂接种记录。",
+      linkedOptionLabel: "同时删除时间轴对应的接种记录",
+      action: () => model.removeVaccination(id, linkedChoice.value),
+    });
     return;
   }
-  openConfirm({
-    title: "撤销这剂接种记录？",
-    description: "这剂接种来自记录录入，是否一并删除时间轴里对应的记录？",
-    confirmLabel: "确认撤销",
-    success: "已撤销这剂接种记录。",
-    linkedOptionLabel: "同时删除时间轴对应的接种记录",
-    action: () => model.removeVaccination(id, linkedChoice.value),
-  });
+  if (record?.code === "custom") {
+    const matchedPaid = matchPaidVaccine(record.name, record.paidId);
+    const activeSubs = vaccinePlan.value.paidSubstitutions ?? [];
+    const isLastForActiveSub = Boolean(
+      matchedPaid &&
+        activeSubs.includes(matchedPaid.id) &&
+        recordsForPaid(vaccinations.value, matchedPaid.id).length <= 1,
+    );
+    const hasLinkedOverride = Object.values(vaccinePlan.value.doseOverrides ?? {}).some(
+      (item) => item !== null && item.recordId === id,
+    );
+    if (isLastForActiveSub || hasLinkedOverride) {
+      const paidName = matchedPaid ? paidVaccineLabel(matchedPaid) : record.name || "该自费疫苗";
+      openConfirm({
+        title: "删除这条自费疫苗记录？",
+        description: isLastForActiveSub
+          ? `这是当前最后一条「${paidName}」记录，是否同时取消「疫苗计划」里对应的自费替代标记？`
+          : "这条记录已关联到「疫苗计划」中的单剂自费替代，是否同时解除关联？",
+        confirmLabel: "确认删除",
+        success: "已删除这条自费疫苗记录。",
+        linkedOptionLabel: isLastForActiveSub
+          ? `同时取消「疫苗计划」里的「${paidName}」替代`
+          : "同时解除「疫苗计划」里的单剂替代关联",
+        action: async () => {
+          await model.removeVaccination(id);
+          if (linkedChoice.value) {
+            await model.saveVaccinePlan(
+              unlinkRecordFromPlan(
+                vaccinePlan.value,
+                id,
+                isLastForActiveSub && matchedPaid ? matchedPaid.id : undefined,
+              ),
+            );
+          }
+        },
+      });
+      return;
+    }
+  }
+  void perform(() => model.removeVaccination(id), "已撤销这剂接种记录。");
 }
 
 function saveMeasurement(values: {

@@ -42,7 +42,7 @@ import {
 import { inspectMedia, validateMediaFile, type PreparedMedia } from "./media";
 import { isWorkspace, migrateMediaIds } from "../domain/workspace-schema";
 import { validateProfile } from "../domain/profile";
-import { defaultVaccinePlan } from "../domain/vaccines";
+import { defaultVaccinePlan, normalizeVaccinePlan } from "../domain/vaccines";
 import type { VaccinationRecord, VaccinePlan } from "../types";
 import { decodeBackup } from "./backup";
 import { clearAgentChats } from "./agent-chat";
@@ -674,10 +674,7 @@ export function useWorkspace() {
     await update((next) => {
       const profile = next.profiles.find((item) => item.id === next.activeProfileId);
       if (!profile) throw new Error("当前宝宝档案不在了，请刷新后再试。");
-      profile.vaccinePlan = {
-        specialProgram: Boolean(plan.specialProgram),
-        choices: { ...plan.choices },
-      };
+      profile.vaccinePlan = normalizeVaccinePlan(plan);
     });
   }
 

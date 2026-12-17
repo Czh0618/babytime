@@ -1,6 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref } from "vue";
-import { CalendarPlus, Check, FileDown, Plus, Stethoscope, Trash2 } from "@lucide/vue";
+import {
+  ArrowRight,
+  CalendarPlus,
+  Check,
+  FileDown,
+  Plus,
+  RotateCcw,
+  Stethoscope,
+  Trash2,
+} from "@lucide/vue";
 import type {
   BabyProfile,
   GrowthEntry,
@@ -10,7 +19,12 @@ import type {
 } from "../types";
 import {
   STATUS_LABELS,
+  applyPaidSubstitution,
+  paidCoverageBy,
   pendingVaccinesOn,
+  recordsForPaid,
+  setDoseOverride,
+  substitutablePaidVaccines,
   summarizeVaccines,
   vaccineTasks,
   type VaccineStatus,
@@ -19,9 +33,12 @@ import {
 import { VACCINE_SOURCE } from "../data/vaccines-2026";
 import {
   PAID_VACCINES,
+  PAID_VACCINE_BY_ID,
   PAID_VACCINE_DISCLAIMER,
   PAID_VACCINE_PRICE_HINT,
   PAID_VACCINE_SOURCE,
+  matchPaidVaccine,
+  paidVaccineLabel,
   type PaidVaccine,
 } from "../data/vaccines-paid";
 import {
@@ -74,18 +91,23 @@ const emit = defineEmits<{
 }>();
 
 const today = localDate();
-const filter = ref<"todo" | "all" | "done">("todo");
+const filter = ref<"todo" | "all" | "done" | "substituted">("todo");
 const editing = ref("");
+const recordMode = ref<"program" | "substitute">("program");
 const form = reactive({ date: today, clinic: "", lot: "" });
+const subForm = reactive({ recordId: "", paidId: "", label: "" });
 const custom = reactive({
+  paidId: "",
   name: "",
   dose: "1",
   date: today,
   clinic: "",
   lot: "",
   cost: "",
+  syncPlan: true,
 });
 const customForm = ref<HTMLFormElement | null>(null);
+const paidFold = ref<{ open: (scroll?: boolean) => void } | null>(null);
 
 const tasks = computed(() =>
   vaccineTasks(props.baby, props.plan, props.records, today),
@@ -94,6 +116,8 @@ const summary = computed(() => summarizeVaccines(tasks.value));
 const visible = computed(() => {
   if (filter.value === "done")
     return tasks.value.filter((item) => item.status === "done");
+  if (filter.value === "substituted")
+    return tasks.value.filter((item) => item.status === "substituted");
   if (filter.value === "all") return tasks.value;
   return tasks.value.filter(
     (item) => item.status === "overdue" || item.status === "due-soon",
@@ -104,6 +128,29 @@ const customRecords = computed(() =>
     .filter((item) => item.code === "custom")
     .sort((a, b) => b.date.localeCompare(a.date)),
 );
+const activeSubIds = computed(() => new Set(props.plan.paidSubstitutions ?? []));
+const activePaidItems = computed(() =>
+  (props.plan.paidSubstitutions ?? [])
+    .map((id) => PAID_VACCINE_BY_ID[id])
+    .filter((item): item is PaidVaccine => Boolean(item)),
+);
+const paidCoverage = computed(() => paidCoverageBy(props.plan, props.records));
+const matchedCustomPaid = computed(() =>
+  matchPaidVaccine(custom.name, custom.paidId || undefined),
+);
+const canSyncPlanFromCustom = computed(() =>
+  Boolean(
+    matchedCustomPaid.value?.replacesProgram?.length &&
+      !activeSubIds.value.has(matchedCustomPaid.value.id),
+  ),
+);
+const linkedOverrideRecordIds = computed(() => {
+  const ids = new Set<string>();
+  for (const value of Object.values(props.plan.doseOverrides ?? {})) {
+    if (value?.recordId) ids.add(value.recordId);
+  }
+  return ids;
+});
 
 const metric = ref<GrowthMetric>("weightKg");
 const metricSpec = computed(
@@ -131,8 +178,10 @@ const schoolPending = computed(
   () => pendingVaccinesOn(props.baby, props.plan, props.records, today).length,
 );
 const signCount = computed(() => Object.keys(props.warningSigns).length);
-const vaccineHint = computed(
-  () => `已记录 ${summary.value.done} / ${summary.value.total} 剂`,
+const vaccineHint = computed(() =>
+  summary.value.substituted
+    ? `已记录 ${summary.value.done} 剂 · 自费替代 ${summary.value.substituted} 剂 / 共 ${summary.value.total} 剂`
+    : `已记录 ${summary.value.done} / ${summary.value.total} 剂`,
 );
 const vaccineBadge = computed(() => {
   const todo = summary.value.overdue + summary.value.dueSoon;
@@ -174,7 +223,12 @@ const schoolHint = computed(() =>
 );
 const customHint = computed(() => {
   const paid = customRecords.value.length;
-  return paid ? `已记录 ${paid} 剂` : `目录 ${PAID_VACCINES.length} 支可参考`;
+  const subLabels = activePaidItems.value.map(paidVaccineLabel).join("、");
+  if (paid && subLabels) return `已记录 ${paid} 剂 · 已关联替代（${subLabels}）`;
+  if (paid) return `已记录 ${paid} 剂`;
+  if (subLabels)
+    return `已关联替代（${subLabels}）· 目录 ${PAID_VACCINES.length} 支可参考`;
+  return `目录 ${PAID_VACCINES.length} 支可参考`;
 });
 const focusText = computed(() => {
   const parts: string[] = [];
@@ -219,9 +273,14 @@ function statusClass(status: VaccineStatus) {
 
 function startRecord(task: VaccineTask) {
   editing.value = key(task);
+  recordMode.value = "program";
   form.date = today;
   form.clinic = "";
   form.lot = "";
+  const suggested = substitutablePaidVaccines(task.code, task.dose)[0];
+  subForm.recordId = "";
+  subForm.paidId = suggested?.id ?? "";
+  subForm.label = suggested ? paidVaccineLabel(suggested) : "";
 }
 
 function save(task: VaccineTask) {
@@ -237,6 +296,87 @@ function save(task: VaccineTask) {
   editing.value = "";
 }
 
+function chooseComboSub(paidId?: "dtap-ipv-hib" | "dtap-hib") {
+  let next = applyPaidSubstitution(props.plan, "dtap-ipv-hib", false);
+  next = applyPaidSubstitution(next, "dtap-hib", false);
+  if (paidId) next = applyPaidSubstitution(next, paidId, true);
+  emit("savePlan", next);
+}
+
+function toggleMenSub(paidId?: "mpsv-ac-conj" | "mpv-acyw135") {
+  if (!paidId) {
+    let next = applyPaidSubstitution(props.plan, "mpsv-ac-conj", false);
+    next = applyPaidSubstitution(next, "mpv-acyw135", false);
+    emit("savePlan", next);
+    return;
+  }
+  emit(
+    "savePlan",
+    applyPaidSubstitution(props.plan, paidId, !activeSubIds.value.has(paidId)),
+  );
+}
+
+function enablePlanSub(paidId: string) {
+  emit("savePlan", applyPaidSubstitution(props.plan, paidId, true));
+  editing.value = "";
+}
+
+function onSelectSubRecord() {
+  const rec = customRecords.value.find((item) => item.id === subForm.recordId);
+  if (!rec) return;
+  const paid = matchPaidVaccine(rec.name, rec.paidId);
+  subForm.paidId = paid?.id ?? "";
+  subForm.label = paid ? paidVaccineLabel(paid) : rec.name || "自费疫苗";
+}
+
+function saveDoseSub(task: VaccineTask) {
+  const label = subForm.label.trim();
+  if (!label) return;
+  const matched = matchPaidVaccine(label, subForm.paidId || undefined);
+  emit(
+    "savePlan",
+    setDoseOverride(props.plan, task.code, task.dose, {
+      label,
+      ...(matched ? { paidId: matched.id } : {}),
+      ...(subForm.recordId ? { recordId: subForm.recordId } : {}),
+    }),
+  );
+  editing.value = "";
+}
+
+function restoreProgramDose(task: VaccineTask) {
+  emit(
+    "savePlan",
+    setDoseOverride(
+      props.plan,
+      task.code,
+      task.dose,
+      task.substitution?.source === "plan" ? null : undefined,
+    ),
+  );
+}
+
+function paidCount(paidId: string) {
+  return recordsForPaid(props.records, paidId).length;
+}
+
+function isRecordLinkedToPlan(record: VaccinationRecord) {
+  if (linkedOverrideRecordIds.value.has(record.id)) return true;
+  const paid = matchPaidVaccine(record.name, record.paidId);
+  return Boolean(paid && activeSubIds.value.has(paid.id));
+}
+
+function jumpToPaid(paidId?: string, prefill = false) {
+  paidFold.value?.open(false);
+  if (prefill && paidId && PAID_VACCINE_BY_ID[paidId]) {
+    pickPaid(PAID_VACCINE_BY_ID[paidId]!);
+    return;
+  }
+  void nextTick(() => {
+    paidFold.value?.open(true);
+  });
+}
+
 function remove(record?: VaccinationRecord) {
   if (record) emit("removeRecord", record.id);
 }
@@ -245,14 +385,22 @@ function addToCalendar(task: VaccineTask) {
   emit("calendar", task);
 }
 
+function onCustomNameInput() {
+  const matched = matchPaidVaccine(custom.name);
+  custom.paidId = matched?.id ?? "";
+  if (matched?.replacesProgram?.length) custom.syncPlan = true;
+}
+
 function addCustom() {
   const name = custom.name.trim();
   const dose = Math.max(1, Math.round(Number(custom.dose) || 1));
   if (!name || !custom.date) return;
   // type=number 的 v-model 会把输入转成数字，没填时是空字符串，不能当字符串处理。
   const cost = custom.cost === "" ? undefined : Number(custom.cost);
+  const matched = matchPaidVaccine(name, custom.paidId || undefined);
   emit("addRecord", {
     code: "custom",
+    ...(matched ? { paidId: matched.id } : {}),
     name,
     dose,
     date: custom.date,
@@ -260,25 +408,35 @@ function addCustom() {
     lot: custom.lot.trim() || undefined,
     cost: cost !== undefined && Number.isFinite(cost) && cost >= 0 ? cost : undefined,
   });
+  if (
+    matched?.replacesProgram?.length &&
+    custom.syncPlan &&
+    !activeSubIds.value.has(matched.id)
+  ) {
+    emit("savePlan", applyPaidSubstitution(props.plan, matched.id, true));
+  }
+  custom.paidId = "";
   custom.name = "";
   custom.dose = "1";
   custom.date = today;
   custom.clinic = "";
   custom.lot = "";
   custom.cost = "";
+  custom.syncPlan = true;
 }
 
 /**
  * 点目录里的「记录」：把名称和下一剂预填进表单。
- * 目录里的程序只是文字参考，不推算日期，也不改疫苗计划。
+ * 目录里的程序只是文字参考，不推算日期，也不会自动静默改动计划。
  */
 function pickPaid(item: PaidVaccine) {
-  const used = props.records.filter(
-    (record) => record.code === "custom" && record.name === item.name,
-  ).length;
+  const used = recordsForPaid(props.records, item.id).length;
+  custom.paidId = item.id;
   custom.name = item.name;
   custom.dose = String(Math.min(item.doses, used + 1));
   custom.date = today;
+  custom.syncPlan = true;
+  paidFold.value?.open(false);
   void nextTick(() =>
     customForm.value?.scrollIntoView({ block: "center", behavior: "smooth" }),
   );
@@ -402,6 +560,82 @@ function toggleSpecial(event: Event) {
             灭活
           </button>
         </div>
+        <div class="choice-row" role="group" aria-label="百白破与脊灰自费替代">
+          <span>百白破 / 脊灰</span>
+          <button
+            type="button"
+            class="choice-button"
+            :aria-pressed="!activeSubIds.has('dtap-ipv-hib') && !activeSubIds.has('dtap-hib')"
+            @click="chooseComboSub()"
+          >
+            按规划分开打
+          </button>
+          <button
+            type="button"
+            class="choice-button"
+            :aria-pressed="activeSubIds.has('dtap-ipv-hib')"
+            @click="chooseComboSub('dtap-ipv-hib')"
+          >
+            五联疫苗
+          </button>
+          <button
+            type="button"
+            class="choice-button"
+            :aria-pressed="activeSubIds.has('dtap-hib')"
+            @click="chooseComboSub('dtap-hib')"
+          >
+            四联疫苗
+          </button>
+        </div>
+        <div class="choice-row" role="group" aria-label="流脑自费替代">
+          <span>流脑</span>
+          <button
+            type="button"
+            class="choice-button"
+            :aria-pressed="!activeSubIds.has('mpsv-ac-conj') && !activeSubIds.has('mpv-acyw135')"
+            @click="toggleMenSub()"
+          >
+            按规划
+          </button>
+          <button
+            type="button"
+            class="choice-button"
+            :aria-pressed="activeSubIds.has('mpsv-ac-conj')"
+            @click="toggleMenSub('mpsv-ac-conj')"
+          >
+            AC 结合替 A 群
+          </button>
+          <button
+            type="button"
+            class="choice-button"
+            :aria-pressed="activeSubIds.has('mpv-acyw135')"
+            @click="toggleMenSub('mpv-acyw135')"
+          >
+            ACYW135 替 AC
+          </button>
+        </div>
+        <div v-if="activePaidItems.length" class="sub-banner">
+          <p class="sub-banner-text">
+            已将
+            <template v-for="(item, idx) in activePaidItems" :key="item.id">
+              <template v-if="idx > 0">；</template>
+              <strong>{{ paidVaccineLabel(item) }}</strong>对应的{{ item.replacesSummary }}
+            </template>
+            标为「自费替代」，不再计入待办；具体请以接种门诊与接种证为准。
+          </p>
+          <div class="sub-banner-actions">
+            <button
+              v-for="item in activePaidItems"
+              :key="item.id"
+              type="button"
+              class="sub-jump-button"
+              @click="jumpToPaid(item.id, true)"
+            >
+              去「自费疫苗」记{{ paidVaccineLabel(item) }}（已记 {{ paidCount(item.id) }}/{{ item.doses }} 剂）
+              <ArrowRight :size="13" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
       </div>
 
       <div class="filter-tabs" aria-label="疫苗筛选">
@@ -428,6 +662,15 @@ function toggleSpecial(event: Event) {
           @click="filter = 'done'"
         >
           已接种
+        </button>
+        <button
+          v-if="summary.substituted > 0 || filter === 'substituted'"
+          type="button"
+          :class="['filter-tab', { active: filter === 'substituted' }]"
+          :aria-pressed="filter === 'substituted'"
+          @click="filter = 'substituted'"
+        >
+          自费替代（{{ summary.substituted }}）
         </button>
       </div>
 
@@ -456,68 +699,174 @@ function toggleSpecial(event: Event) {
                 · 批号 {{ task.record.lot }}</template
               >
             </span>
+            <span v-else-if="task.substitution" class="sub-hint">
+              已由「{{ task.substitution.label }}」替代<template
+                v-if="
+                  task.substitution.linkedCount !== undefined &&
+                  task.substitution.expectedDoses !== undefined
+                "
+              >
+                · 自费已记 {{ task.substitution.linkedCount }}/{{
+                  task.substitution.expectedDoses
+                }}
+                剂</template
+              >
+              <button
+                type="button"
+                class="inline-link"
+                @click="jumpToPaid(task.substitution.paidId)"
+              >
+                查看自费疫苗 →
+              </button>
+            </span>
           </div>
           <span class="pill" :class="statusClass(task.status)">{{
             STATUS_LABELS[task.status]
           }}</span>
           <div class="dose-actions">
-            <button
-              v-if="!task.record"
-              class="button button-secondary small"
-              type="button"
-              :disabled="busy"
-              @click="startRecord(task)"
-            >
-              <Check :size="14" aria-hidden="true" />记一笔
-            </button>
-            <button
-              v-else
-              class="button button-ghost small"
-              type="button"
-              :disabled="busy"
-              @click="remove(task.record)"
-            >
-              <Trash2 :size="14" aria-hidden="true" />撤销
-            </button>
-            <button
-              class="button button-ghost small"
-              type="button"
-              :disabled="busy"
-              @click="addToCalendar(task)"
-            >
-              <CalendarPlus :size="14" aria-hidden="true" />加到日历
-            </button>
-          </div>
-          <div v-if="editing === key(task)" class="record-form">
-            <label class="field"
-              ><span>接种日期</span
-              ><input v-model="form.date" type="date" :max="today"
-            /></label>
-            <label class="field"
-              ><span>门诊 <small>可选</small></span
-              ><input v-model="form.clinic" maxlength="30" placeholder="例如：社区接种门诊"
-            /></label>
-            <label class="field"
-              ><span>批号 <small>可选</small></span
-              ><input v-model="form.lot" maxlength="30"
-            /></label>
-            <div class="record-actions">
+            <template v-if="task.status === 'substituted'">
               <button
-                class="button button-primary small"
+                class="button button-ghost small"
                 type="button"
-                :disabled="busy || !form.date"
-                @click="save(task)"
+                :disabled="busy"
+                @click="restoreProgramDose(task)"
               >
-                保存
+                <RotateCcw :size="14" aria-hidden="true" />恢复规划
+              </button>
+            </template>
+            <template v-else>
+              <button
+                v-if="!task.record"
+                class="button button-secondary small"
+                type="button"
+                :disabled="busy"
+                @click="startRecord(task)"
+              >
+                <Check :size="14" aria-hidden="true" />记一笔
+              </button>
+              <button
+                v-else
+                class="button button-ghost small"
+                type="button"
+                :disabled="busy"
+                @click="remove(task.record)"
+              >
+                <Trash2 :size="14" aria-hidden="true" />撤销
               </button>
               <button
                 class="button button-ghost small"
                 type="button"
-                @click="editing = ''"
+                :disabled="busy"
+                @click="addToCalendar(task)"
               >
-                取消
+                <CalendarPlus :size="14" aria-hidden="true" />加到日历
+              </button>
+            </template>
+          </div>
+          <div v-if="editing === key(task)" class="record-form">
+            <div class="form-mode-tabs" role="group" aria-label="记录方式">
+              <button
+                type="button"
+                class="choice-button"
+                :aria-pressed="recordMode === 'program'"
+                @click="recordMode = 'program'"
+              >
+                按规划接种
+              </button>
+              <button
+                type="button"
+                class="choice-button"
+                :aria-pressed="recordMode === 'substitute'"
+                @click="recordMode = 'substitute'"
+              >
+                已由自费替代
               </button>
             </div>
+            <template v-if="recordMode === 'program'">
+              <label class="field"
+                ><span>接种日期</span
+                ><input v-model="form.date" type="date" :max="today"
+              /></label>
+              <label class="field"
+                ><span>门诊 <small>可选</small></span
+                ><input v-model="form.clinic" maxlength="30" placeholder="例如：社区接种门诊"
+              /></label>
+              <label class="field"
+                ><span>批号 <small>可选</small></span
+                ><input v-model="form.lot" maxlength="30"
+              /></label>
+              <div class="record-actions">
+                <button
+                  class="button button-primary small"
+                  type="button"
+                  :disabled="busy || !form.date"
+                  @click="save(task)"
+                >
+                  保存
+                </button>
+                <button
+                  class="button button-ghost small"
+                  type="button"
+                  @click="editing = ''"
+                >
+                  取消
+                </button>
+              </div>
+            </template>
+            <template v-else>
+              <div
+                v-if="substitutablePaidVaccines(task.code, task.dose).length"
+                class="quick-sub-row"
+              >
+                <span class="muted">整套改用常见自费替代（一次处理全部关联剂次）：</span>
+                <div class="quick-sub-buttons">
+                  <button
+                    v-for="paid in substitutablePaidVaccines(task.code, task.dose)"
+                    :key="paid.id"
+                    type="button"
+                    class="button button-secondary small"
+                    :disabled="busy"
+                    @click="enablePlanSub(paid.id)"
+                  >
+                    整套改用{{ paidVaccineLabel(paid) }}
+                  </button>
+                </div>
+              </div>
+              <label v-if="customRecords.length" class="field">
+                <span>或关联已有自费记录 <small>仅替这一剂</small></span>
+                <select v-model="subForm.recordId" @change="onSelectSubRecord">
+                  <option value="">不选具体记录（只填自费疫苗名）</option>
+                  <option v-for="rec in customRecords" :key="rec.id" :value="rec.id">
+                    {{ rec.name || "自费疫苗" }} · 第 {{ rec.dose }} 剂（{{ rec.date }}）
+                  </option>
+                </select>
+              </label>
+              <label class="field">
+                <span>替代自费疫苗名称</span>
+                <input
+                  v-model="subForm.label"
+                  maxlength="40"
+                  placeholder="例如：五联疫苗"
+                />
+              </label>
+              <div class="record-actions">
+                <button
+                  class="button button-primary small"
+                  type="button"
+                  :disabled="busy || !subForm.label.trim()"
+                  @click="saveDoseSub(task)"
+                >
+                  仅标记这一剂已替代
+                </button>
+                <button
+                  class="button button-ghost small"
+                  type="button"
+                  @click="editing = ''"
+                >
+                  取消
+                </button>
+              </div>
+            </template>
           </div>
         </li>
       </ul>
@@ -549,6 +898,149 @@ function toggleSpecial(event: Event) {
           {{ VACCINE_CAUTIONS_SOURCE }}{{ VACCINE_CAUTIONS_DISCLAIMER }}
         </p>
       </section>
+    </HealthFold>
+
+    <HealthFold ref="paidFold" title="自费疫苗" :hint="customHint">
+      <div class="fold-content custom-card">
+      <p class="muted custom-hint">
+        13 价肺炎、五联、轮状、水痘、流感等不在免疫规划里。下面列常见品类与参考程序，
+        点「记录」把名称填进表单；若接种了五联、四联或自费流脑，可在添加时顺手关联替代上方「疫苗计划」中的对应免费剂次。目录只作参考，不推算接种日期。
+      </p>
+
+      <details class="paid-catalog">
+        <summary>常见自费疫苗目录（{{ PAID_VACCINES.length }} 支）</summary>
+        <ul class="paid-list">
+          <li
+            v-for="item in PAID_VACCINES"
+            :key="item.id"
+            :class="{ 'paid-covered': Boolean(paidCoverage[item.id]) }"
+          >
+            <div class="paid-main">
+              <div class="paid-title-row">
+                <strong>{{ item.name }}</strong>
+                <span v-if="paidCount(item.id)" class="paid-tag paid-tag-count">
+                  已记 {{ paidCount(item.id) }}/{{ item.doses }} 剂
+                </span>
+                <span v-if="activeSubIds.has(item.id)" class="paid-tag paid-tag-sub">
+                  已替代规划
+                </span>
+                <span v-if="paidCoverage[item.id]" class="paid-tag paid-tag-covered">
+                  已含于{{ paidVaccineLabel(paidCoverage[item.id]!) }}
+                </span>
+              </div>
+              <span class="muted">{{ item.protects }}</span>
+              <span class="muted"
+                >{{ item.schedule }}<template v-if="item.note">
+                  · {{ item.note }}</template
+                ></span
+              >
+            </div>
+            <button
+              class="button button-ghost small"
+              type="button"
+              :disabled="busy"
+              @click="pickPaid(item)"
+            >
+              {{ paidCoverage[item.id] ? "仍要记录" : "记录" }}
+            </button>
+          </li>
+        </ul>
+        <p class="source-line">
+          {{ PAID_VACCINE_DISCLAIMER }} {{ PAID_VACCINE_SOURCE }}
+        </p>
+      </details>
+
+      <p class="muted custom-hint">{{ PAID_VACCINE_PRICE_HINT }}</p>
+
+      <form ref="customForm" class="custom-form" @submit.prevent="addCustom">
+        <label class="field"
+          ><span>疫苗名称</span
+          ><input
+            v-model="custom.name"
+            maxlength="30"
+            placeholder="例如：五联疫苗 / 13 价肺炎"
+            @input="onCustomNameInput"
+        /></label>
+        <div class="two-fields">
+          <label class="field"
+            ><span>第几剂</span
+            ><input
+              v-model="custom.dose"
+              type="number"
+              min="1"
+              max="20"
+              inputmode="numeric"
+          /></label>
+          <label class="field"
+            ><span>接种日期</span
+            ><input v-model="custom.date" type="date" :max="today"
+          /></label>
+        </div>
+        <div class="two-fields">
+          <label class="field"
+            ><span>门诊 <small>可选</small></span
+            ><input
+              v-model="custom.clinic"
+              maxlength="30"
+              placeholder="例如：社区接种门诊"
+          /></label>
+          <label class="field"
+            ><span>批号 <small>可选</small></span
+            ><input v-model="custom.lot" maxlength="30"
+          /></label>
+        </div>
+        <label class="field"
+          ><span>花费（元）<small>可选</small></span
+          ><input
+            v-model="custom.cost"
+            type="number"
+            min="0"
+            step="0.01"
+            inputmode="decimal"
+            placeholder="例如 618"
+        /></label>
+        <label v-if="canSyncPlanFromCustom && matchedCustomPaid" class="check-field sync-plan-check">
+          <input v-model="custom.syncPlan" type="checkbox" />
+          同步在「疫苗计划」中将{{ matchedCustomPaid.replacesSummary }}标为「自费替代」
+        </label>
+        <button
+          class="button button-secondary"
+          type="submit"
+          :disabled="busy || !custom.name.trim()"
+        >
+          <Plus :size="15" aria-hidden="true" />添加
+        </button>
+      </form>
+      <ul v-if="customRecords.length" class="custom-list">
+        <li v-for="item in customRecords" :key="item.id">
+          <div class="custom-item-main">
+            <div class="paid-title-row">
+              <strong>{{ item.name || "自费疫苗" }} · 第 {{ item.dose }} 剂</strong>
+              <span v-if="isRecordLinkedToPlan(item)" class="paid-tag paid-tag-sub">
+                已关联疫苗计划
+              </span>
+            </div>
+            <span class="muted"
+              >{{ fullDate(item.date)
+              }}<template v-if="item.clinic"> · {{ item.clinic }}</template
+              ><template v-if="item.lot"> · 批号 {{ item.lot }}</template
+              ><template v-if="item.cost !== undefined">
+                · ¥{{ item.cost }}</template
+              ></span
+            >
+          </div>
+          <button
+            class="button button-ghost small"
+            type="button"
+            :disabled="busy"
+            @click="remove(item)"
+          >
+            删除
+          </button>
+        </li>
+      </ul>
+      <p v-else class="empty-hint">还没有自费疫苗记录。</p>
+      </div>
     </HealthFold>
 
     <!-- P8.1：儿保十三次只在健康页显示状态，今天页不加提示、不做推送。 -->
@@ -700,121 +1192,6 @@ function toggleSpecial(event: Event) {
     <!-- P8.6：目标日期默认今天、可打印；只按国家免疫规划列缺剂次。 -->
     <HealthFold title="入托入学接种核对" :hint="schoolHint">
       <SchoolCheckCard embedded :baby="baby" :plan="plan" :records="records" />
-    </HealthFold>
-
-    <HealthFold title="自费疫苗" :hint="customHint">
-      <div class="fold-content custom-card">
-      <p class="muted custom-hint">
-        13 价肺炎、轮状、水痘、流感等不在免疫规划里。下面列常见品类与参考程序，
-        点「记录」把名称填进表单；目录只作参考，不推算接种日期。
-      </p>
-
-      <details class="paid-catalog">
-        <summary>常见自费疫苗目录（{{ PAID_VACCINES.length }} 支）</summary>
-        <ul class="paid-list">
-          <li v-for="item in PAID_VACCINES" :key="item.id">
-            <div class="paid-main">
-              <strong>{{ item.name }}</strong>
-              <span class="muted">{{ item.protects }}</span>
-              <span class="muted"
-                >{{ item.schedule }}<template v-if="item.note">
-                  · {{ item.note }}</template
-                ></span
-              >
-            </div>
-            <button
-              class="button button-ghost small"
-              type="button"
-              :disabled="busy"
-              @click="pickPaid(item)"
-            >
-              记录
-            </button>
-          </li>
-        </ul>
-        <p class="source-line">
-          {{ PAID_VACCINE_DISCLAIMER }} {{ PAID_VACCINE_SOURCE }}
-        </p>
-      </details>
-
-      <p class="muted custom-hint">{{ PAID_VACCINE_PRICE_HINT }}</p>
-
-      <form ref="customForm" class="custom-form" @submit.prevent="addCustom">
-        <label class="field"
-          ><span>疫苗名称</span
-          ><input v-model="custom.name" maxlength="30" placeholder="例如：13 价肺炎"
-        /></label>
-        <div class="two-fields">
-          <label class="field"
-            ><span>第几剂</span
-            ><input
-              v-model="custom.dose"
-              type="number"
-              min="1"
-              max="20"
-              inputmode="numeric"
-          /></label>
-          <label class="field"
-            ><span>接种日期</span
-            ><input v-model="custom.date" type="date" :max="today"
-          /></label>
-        </div>
-        <div class="two-fields">
-          <label class="field"
-            ><span>门诊 <small>可选</small></span
-            ><input
-              v-model="custom.clinic"
-              maxlength="30"
-              placeholder="例如：社区接种门诊"
-          /></label>
-          <label class="field"
-            ><span>批号 <small>可选</small></span
-            ><input v-model="custom.lot" maxlength="30"
-          /></label>
-        </div>
-        <label class="field"
-          ><span>花费（元）<small>可选</small></span
-          ><input
-            v-model="custom.cost"
-            type="number"
-            min="0"
-            step="0.01"
-            inputmode="decimal"
-            placeholder="例如 618"
-        /></label>
-        <button
-          class="button button-secondary"
-          type="submit"
-          :disabled="busy || !custom.name.trim()"
-        >
-          <Plus :size="15" aria-hidden="true" />添加
-        </button>
-      </form>
-      <ul v-if="customRecords.length" class="custom-list">
-        <li v-for="item in customRecords" :key="item.id">
-          <div class="custom-item-main">
-            <strong>{{ item.name || "自费疫苗" }} · 第 {{ item.dose }} 剂</strong>
-            <span class="muted"
-              >{{ fullDate(item.date)
-              }}<template v-if="item.clinic"> · {{ item.clinic }}</template
-              ><template v-if="item.lot"> · 批号 {{ item.lot }}</template
-              ><template v-if="item.cost !== undefined">
-                · ¥{{ item.cost }}</template
-              ></span
-            >
-          </div>
-          <button
-            class="button button-ghost small"
-            type="button"
-            :disabled="busy"
-            @click="remove(item)"
-          >
-            删除
-          </button>
-        </li>
-      </ul>
-      <p v-else class="empty-hint">还没有自费疫苗记录。</p>
-      </div>
     </HealthFold>
   </section>
 </template>
@@ -999,6 +1376,117 @@ function toggleSpecial(event: Event) {
 .record-hint {
   color: var(--accent);
 }
+.sub-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-xs);
+  line-height: 1.6;
+  color: var(--sage-ink);
+}
+.inline-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: var(--font-xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+.inline-link:hover {
+  text-decoration: underline;
+}
+.sub-banner {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.sub-banner-text {
+  margin: 0;
+  font-size: var(--font-xs);
+  line-height: 1.6;
+  color: var(--muted);
+}
+.sub-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sub-jump-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 34px;
+  padding: 4px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  color: var(--accent);
+  font-size: var(--font-xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+.form-mode-tabs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.quick-sub-row {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: var(--font-xs);
+}
+.quick-sub-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.paid-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.paid-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.paid-tag-count {
+  background: var(--sage);
+  color: var(--sage-ink);
+}
+.paid-tag-sub {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+.paid-tag-covered {
+  background: var(--tint);
+  color: var(--muted);
+}
+.paid-list li.paid-covered {
+  opacity: 0.68;
+}
+.sync-plan-check {
+  grid-column: 1 / -1;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--tint);
+  font-size: var(--font-xs);
+  line-height: 1.6;
+}
 .choice-hint {
   color: var(--muted);
   font-style: italic;
@@ -1140,6 +1628,10 @@ function toggleSpecial(event: Event) {
 }
 .pill-done {
   background: var(--sage);
+  color: var(--sage-ink);
+}
+.pill-substituted {
+  background: color-mix(in srgb, var(--sage) 55%, var(--tint));
   color: var(--sage-ink);
 }
 .pill-overdue {

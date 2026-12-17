@@ -39,6 +39,8 @@ export interface VisitSummaryData {
   medicines: Array<{ at: string; text: string }>;
   vaccines: {
     done: number;
+    substituted: number;
+    substitutedLabels: string[];
     overdue: number;
     dueSoon: number;
     upcoming: Array<{ name: string; dose: number; dueDate: string }>;
@@ -121,6 +123,13 @@ export function buildVisitSummary(
 
   const tasks: VaccineTask[] = vaccineTasks(baby, plan, records, today);
   const summary = summarizeVaccines(tasks);
+  const substitutedLabels = [
+    ...new Set(
+      tasks
+        .filter((task) => task.status === "substituted" && task.substitution)
+        .map((task) => task.substitution!.label),
+    ),
+  ];
   const upcoming = tasks
     .filter((task) => task.status === "overdue" || task.status === "due-soon")
     .slice(0, 8)
@@ -189,6 +198,8 @@ export function buildVisitSummary(
     medicines,
     vaccines: {
       done: summary.done,
+      substituted: summary.substituted,
+      substitutedLabels,
       overdue: summary.overdue,
       dueSoon: summary.dueSoon,
       upcoming,

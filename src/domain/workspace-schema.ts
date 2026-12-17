@@ -245,6 +245,36 @@ function validItems<T extends { id: string; updatedAt?: unknown; deviceId?: unkn
   });
 }
 
+function validPaidSubstitutions(value: unknown): boolean {
+  return (
+    value === undefined ||
+    (Array.isArray(value) &&
+      value.every(
+        (item) => typeof item === "string" && item.length > 0 && item.length <= 80,
+      ))
+  );
+}
+
+function validDoseOverrides(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.entries(value as Record<string, unknown>).every(([key, item]) => {
+    if (!key || key.length > 80) return false;
+    if (item === null) return true;
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const sub = item as Record<string, unknown>;
+    return (
+      typeof sub.label === "string" &&
+      sub.label.trim().length > 0 &&
+      sub.label.length <= 80 &&
+      (sub.paidId === undefined ||
+        (typeof sub.paidId === "string" && sub.paidId.length > 0 && sub.paidId.length <= 80)) &&
+      (sub.recordId === undefined ||
+        (typeof sub.recordId === "string" && sub.recordId.length > 0 && sub.recordId.length <= 200))
+    );
+  });
+}
+
 function validVaccinePlan(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const plan = value as Record<string, unknown>;
@@ -255,7 +285,9 @@ function validVaccinePlan(value: unknown): boolean {
   return (
     typeof plan.specialProgram === "boolean" &&
     optionalEnum(option.je, ["JE-L", "JE-I"]) &&
-    optionalEnum(option.hepa, ["HepA-L", "HepA-I"])
+    optionalEnum(option.hepa, ["HepA-L", "HepA-I"]) &&
+    validPaidSubstitutions(plan.paidSubstitutions) &&
+    validDoseOverrides(plan.doseOverrides)
   );
 }
 
@@ -306,7 +338,7 @@ function validBackupWorkspace(workspace: StoredWorkspace): boolean {
         typeof item.code === "string" && typeof item.date === "string" &&
         finiteNumber(item.dose) && item.dose > 0 &&
         typeof item.createdAt === "string" &&
-        optionalString(item.name) && optionalString(item.clinic) &&
+        optionalString(item.paidId) && optionalString(item.name) && optionalString(item.clinic) &&
         optionalString(item.lot) && optionalNumber(item.cost) &&
         optionalString(item.inputId))) &&
     ((data as LegacyLike).vaccinePlan === undefined || validVaccinePlan((data as LegacyLike).vaccinePlan)) &&

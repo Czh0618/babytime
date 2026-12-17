@@ -131,6 +131,8 @@ export interface VaccinationRecord extends SyncMeta {
   babyId?: string;
   /** 程序内缩写；自费疫苗用 "custom"。 */
   code: string;
+  /** 自费疫苗目录 id（如 "dtap-ipv-hib"），便于关联替代关系与统计剂次。 */
+  paidId?: string;
   /** 自费疫苗名称，程序内疫苗留空。 */
   name?: string;
   /** 第几剂。 */
@@ -146,11 +148,24 @@ export interface VaccinationRecord extends SyncMeta {
   inputId?: string;
 }
 
+export interface VaccineSubstitution {
+  /** 关联的自费疫苗目录 id（可选，支持目录外自定义自费疫苗）。 */
+  paidId?: string;
+  /** 展示用疫苗名称，例如「五联疫苗」。 */
+  label: string;
+  /** 可选：关联的具体自费接种记录 id。 */
+  recordId?: string;
+}
+
 export interface VaccinePlan {
   /** 乙肝特殊程序：母亲 HBsAg 阳性且出生体重 <2000g。 */
   specialProgram: boolean;
   /** 乙脑、甲肝二选一。 */
   choices: { je?: "JE-L" | "JE-I"; hepa?: "HepA-L" | "HepA-I" };
+  /** 方案级自费替代目录 id 列表（如 ["dtap-ipv-hib"]）。 */
+  paidSubstitutions?: string[];
+  /** 单剂级覆盖（键为 `${code}:${dose}`）：对象为自费替代，null 表示显式恢复按规划接种。 */
+  doseOverrides?: Record<string, VaccineSubstitution | null>;
 }
 
 export interface Workspace {

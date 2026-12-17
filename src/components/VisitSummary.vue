@@ -138,8 +138,15 @@ const emit = defineEmits<{ close: []; print: []; csv: [] }>();
       <section class="visit-block">
         <h3>疫苗状态</h3>
         <p class="muted">
-          已记录 {{ summary.vaccines.done }} 剂 · 已过期未种
-          {{ summary.vaccines.overdue }} 剂 · 30 天内
+          已记录 {{ summary.vaccines.done }} 剂<template
+            v-if="summary.vaccines.substituted"
+          >
+            · 自费替代 {{ summary.vaccines.substituted }} 剂<template
+              v-if="summary.vaccines.substitutedLabels.length"
+            >（{{ summary.vaccines.substitutedLabels.join("、") }}）</template
+            ></template
+          >
+          · 已过期未种 {{ summary.vaccines.overdue }} 剂 · 30 天内
           {{ summary.vaccines.dueSoon }} 剂
         </p>
         <table v-if="summary.vaccines.upcoming.length" class="visit-table">

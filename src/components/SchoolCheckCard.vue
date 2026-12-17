@@ -6,7 +6,7 @@ import type {
   VaccinationRecord,
   VaccinePlan,
 } from "../types";
-import { pendingVaccinesOn } from "../domain/vaccines";
+import { pendingVaccinesOn, substitutedVaccinesOn } from "../domain/vaccines";
 import { localDate, formatDate } from "../domain/date";
 import { SCHOOL_CHECK_COPY, SCHOOL_CHECK_SOURCE } from "../data/school-check-cn";
 
@@ -22,6 +22,20 @@ const targetDate = ref(localDate());
 const items = computed(() =>
   pendingVaccinesOn(props.baby, props.plan, props.records, targetDate.value),
 );
+const substituted = computed(() =>
+  substitutedVaccinesOn(props.baby, props.plan, props.records, targetDate.value),
+);
+const substitutedNote = computed(() => {
+  if (!substituted.value.totalDoses) return "";
+  const detail = substituted.value.groups
+    .map((group) =>
+      group.linkedCount !== undefined && group.expectedDoses !== undefined
+        ? `${group.label}（本机已记 ${group.linkedCount}/${group.expectedDoses} 剂）`
+        : group.label,
+    )
+    .join("、");
+  return `另有 ${substituted.value.totalDoses} 剂已标记由自费疫苗替代（${detail}），未列入上方缺剂次；实际查验以预防接种证和接种单位评估为准。`;
+});
 const hasPendingChoice = computed(() =>
   items.value.some((item) => item.pendingChoice),
 );
@@ -72,6 +86,8 @@ function printSheet() {
     </ul>
     <p v-else class="empty-hint">{{ SCHOOL_CHECK_COPY.empty }}</p>
 
+    <p v-if="substitutedNote" class="school-hint">{{ substitutedNote }}</p>
+
     <p class="school-note">{{ SCHOOL_CHECK_COPY.scope }}</p>
     <p class="school-note">{{ SCHOOL_CHECK_COPY.limits }}</p>
     <p class="school-note">{{ SCHOOL_CHECK_COPY.timing }}</p>
@@ -118,6 +134,7 @@ function printSheet() {
             </tbody>
           </table>
           <p v-else class="muted">{{ SCHOOL_CHECK_COPY.empty }}</p>
+          <p v-if="substitutedNote" class="sheet-note">{{ substitutedNote }}</p>
           <p class="sheet-note">{{ SCHOOL_CHECK_COPY.scope }}</p>
           <p class="sheet-note">{{ SCHOOL_CHECK_COPY.limits }}</p>
           <p class="sheet-note">{{ SCHOOL_CHECK_COPY.note }}</p>
