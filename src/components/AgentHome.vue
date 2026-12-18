@@ -6,6 +6,8 @@ import {
   BookmarkCheck,
   Brain,
   ChartColumn,
+  ChevronDown,
+  ChevronUp,
   FileChartColumn,
   HeartPulse,
   Mic,
@@ -122,10 +124,10 @@ const ICONS: Record<AgentCard["kind"] | "health" | "memory", Component> = {
   health: HeartPulse,
   memory: BookmarkCheck,
 };
-const MAX_TODAY_CARDS = 8;
 const COLLAPSE_TEXT_LENGTH = 150;
 
 const input = ref("");
+const todayExpanded = ref(false);
 const channel = ref(initialAssistantChannel(Boolean(props.syncEnabled)));
 const activity = ref<AssistantActivity>({ kind: "idle" });
 const cloudError = ref("");
@@ -184,6 +186,16 @@ watch(messages, () => writeAgentChat(props.profileId, { messages: messages.value
 const entryById = computed(() => new Map(props.entries.map((entry) => [entry.id, entry])));
 const entryOf = (card: { entryId?: string }) => (card.entryId ? entryById.value.get(card.entryId) : undefined);
 const log = ref<HTMLElement>();
+const dock = ref<HTMLElement>();
+const dockHeight = ref(0);
+const dockObserver = new ResizeObserver((entries) => {
+  dockHeight.value = Math.ceil(entries[0]?.contentRect.height ?? 0);
+});
+watch(dock, (element, previous) => {
+  if (previous) dockObserver.unobserve(previous);
+  if (element) dockObserver.observe(element);
+  else dockHeight.value = 0;
+}, { flush: "post" });
 
 const datedTime = (at: string) => {
   const currentDay = localDate();
@@ -206,6 +218,16 @@ const todayCards = computed(() => {
     .sort((a, b) => a.capturedAt.localeCompare(b.capturedAt))
     .map((entry) => entryCard(entry));
 });
+const latestTodayCard = computed(() => todayCards.value.at(-1));
+const recentTodayCards = computed(() => [...todayCards.value].reverse());
+watch(todayCards, (cards) => {
+  if (!cards.length) todayExpanded.value = false;
+});
+
+function openTodayCard(card: Card) {
+  const entry = entryOf(card);
+  if (entry) emit("open", entry);
+}
 
 interface FeedItem {
   id: string;
@@ -230,7 +252,6 @@ interface FeedItem {
   archivedMs?: number | null;
   deletedMs?: number | null;
   ruleKind?: string;
-  virtual?: boolean;
 }
 
 function toLocalFeedItem(msg: Message): FeedItem {
@@ -318,7 +339,7 @@ const messageItems = computed<FeedItem[]>(() => cloudMode.value
 const visibleMessages = computed(() => filterManagedMessages(messageItems.value, messageView.value, messageCategory.value));
 
 function canSelectMessage(message: FeedItem) {
-  return !message.virtual && !optimisticChatIds.has(message.id) && !message.proposal && message.action?.status !== "pending";
+  return !optimisticChatIds.has(message.id) && !message.proposal && message.action?.status !== "pending";
 }
 
 const selectableMessages = computed(() => visibleMessages.value.filter(canSelectMessage));
@@ -326,32 +347,17 @@ const deletionHasUndo = computed(() => visibleMessages.value.some((message) =>
   deleteIds.value?.includes(message.id) && (message.action?.status === "applied" || message.id === lastSaved.value),
 ));
 
-const feed = computed<FeedDay<FeedItem>[]>(() => {
-  const todayItems: FeedItem[] = conversationView.value && todayCards.value.length
-    ? [
-        {
-          id: "today",
-          virtual: true,
-          from: "agent",
-          text: `今天已记 ${todayCards.value.length} 条`,
-          cards: todayCards.value.slice(-MAX_TODAY_CARDS),
-          note:
-            todayCards.value.length > MAX_TODAY_CARDS
-              ? `更早的 ${todayCards.value.length - MAX_TODAY_CARDS} 条在经典模式的时间轴里。点一条可以查看和修改。`
-              : "点一条可以查看和修改。",
-        },
-      ]
-    : [];
-
-  const groups = groupFeedByDay(visibleMessages.value);
-  return todayItems.length
-    ? [{ key: "overview", label: "", items: todayItems }, ...groups]
-    : groups;
+const feed = computed<FeedDay<FeedItem>[]>(() => groupFeedByDay(visibleMessages.value));
+watch([conversationView, selecting], ([inConversation, isSelecting]) => {
+  if (!inConversation || isSelecting) todayExpanded.value = false;
 });
 
 const scrollToEnd = () =>
   nextTick(() => log.value?.lastElementChild?.scrollIntoView({ block: "end", behavior: "smooth" }));
-watch(sendingChat, scrollToEnd, { flush: "post" });
+watch(sendingChat, (sending) => {
+  if (sending) todayExpanded.value = false;
+  void scrollToEnd();
+}, { flush: "post" });
 
 let loadSeq = 0;
 
@@ -444,6 +450,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  dockObserver.disconnect();
   document.removeEventListener("visibilitychange", reloadWhenVisible);
   window.removeEventListener("online", reloadWhenVisible);
   disposed = true;
@@ -457,6 +464,7 @@ function finishSelection() {
 
 function startSelection() {
   if (managementBusy.value || !canManageMessages.value) return;
+  todayExpanded.value = false;
   selecting.value = true;
   reportPickerOpen.value = false;
   managementInfo.value = "";
@@ -875,7 +883,7 @@ async function submit() {
     push({
       kind: "reply",
       from: "agent",
-      text: "不能用对话删除记录。今天的记录点上面的卡片，在详情里删除；更早的在经典模式的时间轴里。",
+      text: "不能用对话删除记录。今天的记录点「今日记录」里的卡片，在详情里删除；更早的在经典模式的时间轴里。",
       toClassic: true,
     });
   else push({ kind: "choice", from: "agent", text: "这句是要记下来，还是想问记录？", choiceFor: text });
@@ -896,6 +904,8 @@ function choose(message: FeedItem, action: "record" | "ask") {
     aria-label="助手"
     :data-agent-mode="channel.mode"
     :data-agent-activity="activity.kind"
+    :class="{ 'today-expanded': todayExpanded }"
+    :style="{ '--agent-dock-height': `${dockHeight}px` }"
   >
     <div v-if="cloudMode" class="cloud-toolbar">
       <span class="cloud-badge">
@@ -1001,7 +1011,7 @@ function choose(message: FeedItem, action: "record" | "ask") {
         :data-message-kind="message.localKind ?? (message.proactive ? 'proactive' : message.from)"
         :class="['agent-bubble', message.from, { failed: message.failed, proactive: message.proactive }]"
       >
-        <label v-if="selecting && !message.virtual" class="message-select">
+        <label v-if="selecting" class="message-select">
           <input
             type="checkbox"
             :checked="selectedIds.has(message.id)"
@@ -1010,7 +1020,7 @@ function choose(message: FeedItem, action: "record" | "ask") {
           />
           <span>选择这条消息</span>
         </label>
-        <details v-else-if="!message.virtual && canSelectMessage(message)" class="message-menu">
+        <details v-else-if="canSelectMessage(message)" class="message-menu">
           <summary class="message-menu-trigger" aria-label="整理这条消息"><MoreHorizontal :size="18" />更多</summary>
           <div class="message-menu-actions">
             <button class="button button-ghost small" type="button" :disabled="managementBusy || !canManageMessages" @click="requestMessageOperation([message.id], messageView === 'active' ? 'archive' : 'restore')">{{ messageView === "active" ? "归档消息" : "恢复消息" }}</button>
@@ -1140,7 +1150,7 @@ function choose(message: FeedItem, action: "record" | "ask") {
         <div v-if="!selecting && message.toClassic" class="agent-actions">
           <button class="button button-secondary small" type="button" @click="emit('classic')">切回经典模式</button>
         </div>
-        <div v-if="!message.virtual" class="agent-message-time">
+        <div class="agent-message-time">
           <time v-if="message.at" :datetime="message.at">{{ message.at.replace("T", " ") }}</time>
           <span v-else>时间未记录</span>
         </div>
@@ -1148,21 +1158,54 @@ function choose(message: FeedItem, action: "record" | "ask") {
       </template>
       <p v-if="sendingChat" class="agent-bubble agent pending">正在思考与处理…</p>
     </div>
-    <form v-if="conversationView && !selecting" class="agent-input" @submit.prevent="submit()">
-      <input
-        v-model="input"
-        :maxlength="cloudMode ? BOT_CHAT_MAX_LENGTH : 400"
-        enterkeyhint="send"
-        :placeholder="usingClientModel ? '输入问题或记录' : '说一句、问一句，或说「记住：…」'"
-        aria-label="记录或提问"
-      />
-      <button class="agent-icon" type="button" aria-label="语音记录" @click="emit('voice')">
-        <Mic :size="20" aria-hidden="true" />
-      </button>
-      <button class="agent-icon send" type="submit" aria-label="发送" :disabled="!input.trim() || busy">
-        <SendHorizontal :size="20" aria-hidden="true" />
-      </button>
-    </form>
+    <div v-if="conversationView && !selecting" ref="dock" class="agent-dock">
+      <section v-if="todayCards.length" class="today-drawer" :class="{ expanded: todayExpanded }">
+        <button
+          class="today-summary"
+          type="button"
+          aria-controls="today-records-panel"
+          :aria-expanded="todayExpanded"
+          @click="todayExpanded = !todayExpanded"
+        >
+          <span class="today-summary-copy">
+            <strong>今日记录</strong>
+            <span>{{ todayCards.length }} 条<span v-if="latestTodayCard"> · 最近 {{ latestTodayCard.title }}</span></span>
+          </span>
+          <ChevronUp v-if="todayExpanded" :size="18" aria-hidden="true" />
+          <ChevronDown v-else :size="18" aria-hidden="true" />
+        </button>
+        <div v-show="todayExpanded" id="today-records-panel" class="today-panel" aria-label="今天的照护记录">
+          <ul class="agent-cards today-cards">
+            <li v-for="card in recentTodayCards" :key="card.entryId">
+              <button
+                class="agent-card"
+                type="button"
+                :data-care="card.kind"
+                @click="openTodayCard(card)"
+              >
+                <component :is="ICONS[card.kind]" :size="18" aria-hidden="true" />
+                <span><strong>{{ card.title }}</strong></span>
+              </button>
+            </li>
+          </ul>
+        </div>
+      </section>
+      <form class="agent-input" @submit.prevent="submit()">
+        <input
+          v-model="input"
+          :maxlength="cloudMode ? BOT_CHAT_MAX_LENGTH : 400"
+          enterkeyhint="send"
+          :placeholder="usingClientModel ? '输入问题或记录' : '说一句、问一句，或说「记住：…」'"
+          aria-label="记录或提问"
+        />
+        <button class="agent-icon" type="button" aria-label="语音记录" @click="emit('voice')">
+          <Mic :size="20" aria-hidden="true" />
+        </button>
+        <button class="agent-icon send" type="submit" aria-label="发送" :disabled="!input.trim() || busy">
+          <SendHorizontal :size="20" aria-hidden="true" />
+        </button>
+      </form>
+    </div>
     <div v-else class="message-return">
       <p>{{ selecting ? "整理期间暂停对话和记录操作。" : "当前正在查看筛选后的消息。" }}</p>
       <button class="button button-secondary" type="button" :disabled="managementBusy" @click="returnToConversation">返回当前全部消息，继续对话</button>
@@ -1261,7 +1304,10 @@ function choose(message: FeedItem, action: "record" | "ask") {
   min-height: 40vh;
 }
 .agent-log > * {
-  scroll-margin-bottom: 84px;
+  scroll-margin-bottom: calc(132px + env(safe-area-inset-bottom));
+}
+.agent-home.today-expanded .agent-log > * {
+  scroll-margin-bottom: calc(var(--agent-dock-height, 160px) + 24px + env(safe-area-inset-bottom));
 }
 .agent-empty {
   margin: 0;
@@ -1472,10 +1518,15 @@ button.agent-card {
 .agent-actions .button {
   min-height: 44px;
 }
-.agent-input {
+.agent-dock {
   position: sticky;
   bottom: 12px;
   z-index: 5;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.agent-input {
   display: flex;
   gap: 8px;
   padding: 8px;
@@ -1483,6 +1534,61 @@ button.agent-card {
   border-radius: 28px;
   background: var(--surface);
   box-shadow: 3px 3px 0 var(--sticker-shadow);
+}
+.today-drawer {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: 2px 2px 0 var(--sticker-shadow);
+}
+.today-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 48px;
+  padding: 6px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.today-summary:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: -3px;
+}
+.today-summary-copy {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  font-size: var(--font-xs);
+}
+.today-summary-copy strong {
+  font-size: 13px;
+}
+.today-summary-copy > span {
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.today-summary > svg {
+  flex: none;
+  color: var(--accent);
+}
+.today-panel {
+  max-height: min(44vh, 340px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 8px 8px;
+  border-top: 1px solid var(--line);
+}
+.today-cards {
+  margin-top: 8px;
 }
 .agent-input:focus-within {
   outline: 2px solid var(--accent);
@@ -1517,11 +1623,22 @@ button.agent-card {
   opacity: 0.45;
 }
 @media (max-width: 760px) {
-  .agent-log > * {
-    scroll-margin-bottom: 170px;
+  .agent-home {
+    padding-bottom: calc(var(--agent-dock-height, 64px) + 20px);
   }
-  .agent-input {
+  .agent-log > * {
+    scroll-margin-bottom: calc(var(--agent-dock-height, 64px) + 104px + env(safe-area-inset-bottom));
+  }
+  .agent-home.today-expanded .agent-log > * {
+    scroll-margin-bottom: calc(var(--agent-dock-height, 64px) + 104px + env(safe-area-inset-bottom));
+  }
+  .agent-dock {
+    position: fixed;
+    left: 50%;
+    width: calc(100% - 44px);
+    max-width: 546px;
     bottom: calc(86px + env(safe-area-inset-bottom));
+    transform: translateX(-50%);
   }
 }
 </style>
