@@ -18,7 +18,7 @@ import type {
   VaccinePlan,
   VaccineSubstitution,
 } from "../types.ts";
-import { localDate } from "./date.ts";
+import { addDays, localDate } from "./date.ts";
 
 /**
  * 疫苗日程：全部由静态程序 + 生日推算，确定性计算，不经过 AI。
@@ -223,11 +223,7 @@ export function addMonths(date: string, months: number): string {
   return localDate(target);
 }
 
-export function addDays(date: string, days: number): string {
-  const [year, month, day] = date.slice(0, 10).split("-").map(Number);
-  const target = new Date(year!, month! - 1, day! + days);
-  return localDate(target);
-}
+export { addDays };
 
 export function dosesFor(
   spec: VaccineSpec,

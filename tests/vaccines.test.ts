@@ -23,6 +23,16 @@ test("自然月加法：月末顺延到当月最后一天", () => {
   assert.equal(addDays("2026-02-28", 1), "2026-03-01");
 });
 
+test("addDays 覆盖跨月、闰年 2 月、负数天与跨年", () => {
+  assert.equal(addDays("2026-01-31", 1), "2026-02-01");
+  assert.equal(addDays("2024-02-28", 1), "2024-02-29");
+  assert.equal(addDays("2024-02-29", 1), "2024-03-01");
+  assert.equal(addDays("2025-02-28", 1), "2025-03-01");
+  assert.equal(addDays("2026-03-01", -1), "2026-02-28");
+  assert.equal(addDays("2026-01-01", -1), "2025-12-31");
+  assert.equal(addDays("2025-12-31", 1), "2026-01-01");
+});
+
 test("闰年 2 月 29 日出生，加 12 个月落到 2 月 28 日", () => {
   assert.equal(addMonths("2024-02-29", 12), "2025-02-28");
   assert.equal(addMonths("2024-02-29", 1), "2024-03-29");

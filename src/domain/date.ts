@@ -8,6 +8,12 @@ export function localDateTime(date = new Date()): string {
   return `${localDate(date)}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+export function addDays(date: string, days: number): string {
+  const [year, month, day] = date.slice(0, 10).split("-").map(Number);
+  const target = new Date(year!, month! - 1, day! + days);
+  return localDate(target);
+}
+
 export function dayAge(birthDate: string, today = localDate()): number {
   const dayNumber = (date: string) => {
     const [year, month, day] = date.slice(0, 10).split("-").map(Number);

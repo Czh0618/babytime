@@ -2,7 +2,7 @@ import type { GrowthEntry } from "../types.ts";
 import { buildStatsDigest } from "./ai.ts";
 import type { ChatTool, ToolOutcome } from "./agent.ts";
 import { CARE_LABELS, type CareObservation } from "./care-types.ts";
-import { localDate } from "./date.ts";
+import { addDays, localDate } from "./date.ts";
 import { deriveSleepSegments, ongoingSleep } from "./sleep.ts";
 import { aggregateByDay, nightSummary } from "./stats.ts";
 
@@ -79,13 +79,7 @@ export const fail = (message: string): ToolOutcome => ({
   failed: true,
 });
 
-function shiftDate(date: string, days: number): string {
-  const value = new Date(`${date}T12:00`);
-  value.setDate(value.getDate() + days);
-  return localDate(value);
-}
-
-function clampInt(value: unknown, fallback: number, max: number): number {
+export function clampInt(value: unknown, fallback: number, max: number): number {
   const number = Math.floor(Number(value));
   return Number.isFinite(number) && number >= 1 ? Math.min(number, max) : fallback;
 }
@@ -143,7 +137,7 @@ function queryRecords(args: Record<string, unknown>, context: AgentToolContext):
   const to = typeof args.to === "string" && DATE.test(args.to) ? args.to : today;
   let from = typeof args.from === "string" && DATE.test(args.from) ? args.from : undefined;
   if (from && from > to) return fail("from 不能晚于 to。");
-  const earliest = shiftDate(to, -MAX_SPAN_DAYS);
+  const earliest = addDays(to, -MAX_SPAN_DAYS);
   const clampedFrom = Boolean(from && from < earliest);
   if (clampedFrom) from = earliest;
   const matched = (kind === "sleep" ? sleepRows(context.entries, now) : entryRows(kind, context.entries))

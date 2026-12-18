@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { ChatTool, ToolOutcome } from "../../src/domain/agent.ts";
+import { clampInt, fail } from "../../src/domain/agent-tools.ts";
 import { ageOn } from "../../src/domain/age.ts";
 import { buildStatsDigest, DIAPER_STATES } from "../../src/domain/ai.ts";
 import { describeCare } from "../../src/domain/care-records.ts";
@@ -14,7 +15,7 @@ import {
   type CareKind,
   type CareObservation,
 } from "../../src/domain/care-types.ts";
-import { localDate, localDateTime } from "../../src/domain/date.ts";
+import { addDays, localDate, localDateTime } from "../../src/domain/date.ts";
 import { growthSeries, latestMeasurement, bmiFrom } from "../../src/domain/growth.ts";
 import { percentileBand } from "../../src/domain/growth-percentiles.ts";
 import { buildHandoffSummary } from "../../src/domain/handoff.ts";
@@ -280,25 +281,6 @@ export const BOT_TOOLS: ChatTool[] = [
   },
 ];
 
-function fail(message: string): ToolOutcome {
-  return {
-    result: JSON.stringify({ error: message }),
-    summary: "",
-    failed: true,
-  };
-}
-
-function shiftDate(date: string, days: number): string {
-  const value = new Date(`${date}T12:00`);
-  value.setDate(value.getDate() + days);
-  return localDate(value);
-}
-
-function clampInt(value: unknown, fallback: number, max: number): number {
-  const number = Math.floor(Number(value));
-  return Number.isFinite(number) && number >= 1 ? Math.min(number, max) : fallback;
-}
-
 interface QueryRow {
   at: string;
   entry: GrowthEntry;
@@ -378,7 +360,7 @@ function queryBotRecords(args: Record<string, unknown>, context: BotToolContext)
   const to = typeof args.to === "string" && DATE_RE.test(args.to) ? args.to : today;
   let from = typeof args.from === "string" && DATE_RE.test(args.from) ? args.from : undefined;
   if (from && from > to) return fail("from 不能晚于 to。");
-  const earliest = shiftDate(to, -MAX_SPAN_DAYS);
+  const earliest = addDays(to, -MAX_SPAN_DAYS);
   const clampedFrom = Boolean(from && from < earliest);
   if (clampedFrom) from = earliest;
   const keyword = typeof args.keyword === "string" ? args.keyword.trim().toLowerCase() : "";
