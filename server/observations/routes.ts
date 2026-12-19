@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
 import type { BotPushFn } from "../bot/actions.ts";
 import type { BotDataSnapshot } from "../bot/types.ts";
+import { CRY_RESOLVED_COOLDOWN_MS, SOUND_GROUP_GAP_MS } from "../../src/domain/sound-events.ts";
 import { authenticateDevice, createDevice, decryptToken, deleteDevice, encryptToken, getDevice, getDeviceRow, ObservationError, profileExists, rotateDeviceCredential, tokenHash, updateDevice } from "./devices.ts";
 import { digest, listCandidates, resolveCandidate, regroupPendingSounds } from "./candidates.ts";
 import { openObservationStore, validCalendarTime, type Row } from "./store.ts";
@@ -61,14 +62,26 @@ export function createObservationRouter(deps: ObservationRouterDeps) {
       else {
         store.db.prepare("update observation_devices set last_event_at=case when last_event_at is null or julianday(last_event_at) < julianday(?) then ? else last_event_at end where id=?").run(at, at, device.id);
         const time = Date.parse(at);
+        const soundKind = (body.data as Row | undefined)?.sound ?? null;
+        const isCry = body.kind === "sound" && soundKind === "cry";
+        const cooldownMs = isCry ? CRY_RESOLVED_COOLDOWN_MS : SOUND_GROUP_GAP_MS;
+        const resolvedScope = isCry && device.baby_id !== null
+          ? "or c.baby_id=?"
+          : isCry && device.room !== null
+            ? "or c.room=?"
+            : "";
+        const resolvedParams = isCry && device.baby_id !== null
+          ? [device.id, device.binding_version, device.baby_id, new Date(time - cooldownMs).toISOString(), new Date(time + cooldownMs).toISOString(), soundKind]
+          : isCry && device.room !== null
+            ? [device.id, device.binding_version, device.room, new Date(time - cooldownMs).toISOString(), new Date(time + cooldownMs).toISOString(), soundKind]
+            : [device.id, device.binding_version, new Date(time - cooldownMs).toISOString(), new Date(time + cooldownMs).toISOString(), soundKind];
         const resolved = store.db.prepare(`select e.occurred_at from observation_events e
           join observation_candidate_events ce on ce.event_id=e.id
           join observation_candidates c on c.id=ce.candidate_id
-          where e.device_id=? and e.binding_version=? and e.kind='sound'
+          where ((e.device_id=? and e.binding_version=?) ${resolvedScope}) and e.kind='sound'
             and e.occurred_at between ? and ? and c.status in ('accepted','merged','ignored','undone')
             and json_extract(e.body,'$.data.sound') is ?`)
-          .all(device.id, device.binding_version, new Date(time - 60_000).toISOString(),
-            new Date(time + 60_000).toISOString(), (body.data as Row | undefined)?.sound ?? null);
+          .all(...resolvedParams);
         if (resolved.some(row => {
           const previous = Date.parse(String(row.occurred_at));
           return !gaps.some(gap => Date.parse(gap.from) < Math.max(previous, time) && Date.parse(gap.to) > Math.min(previous, time));
@@ -77,7 +90,7 @@ export function createObservationRouter(deps: ObservationRouterDeps) {
         store.db.prepare("insert into observation_candidates (id,baby_id,room,status,version) values (?,?,?,'pending',1)").run(candidateId, device.baby_id, device.room);
         store.db.prepare("insert into observation_candidate_events (candidate_id,event_id) values (?,?)").run(candidateId, id);
       }
-      regroupPendingSounds(store, device.id, device.binding_version, gaps);
+      regroupPendingSounds(store, { id: device.id, binding_version: device.binding_version, baby_id: device.baby_id, room: device.room }, now);
     });
     return { status: 201, body: { id } };
   }

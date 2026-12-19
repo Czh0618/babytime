@@ -5,7 +5,7 @@ import { buildHandoffSummary } from "../../src/domain/handoff.ts";
 import { healthCheckTasks } from "../../src/domain/health-checks.ts";
 import { deriveSleepSegments, formatMinutes, ongoingSleep } from "../../src/domain/sleep.ts";
 import { addDays, defaultVaccinePlan, vaccineTasks } from "../../src/domain/vaccines.ts";
-import { observationTime } from "../../src/domain/observation-review.ts";
+import { summarizeObservation } from "../../src/domain/observation-review.ts";
 import type { ObservationCandidate } from "../../src/domain/observations.ts";
 import type { BabyProfile, GrowthEntry, VaccinationRecord } from "../../src/types.ts";
 import type { BotChannelAdapter, ProactiveNotice } from "./channel.ts";
@@ -29,6 +29,20 @@ export interface ProactiveRuleDefinition {
 
 export const DEFAULT_QUIET_START = "22:00";
 export const DEFAULT_QUIET_END = "07:00";
+export const OBSERVATION_DIGEST_COOLDOWN_MS = 60 * 60_000;
+
+function parseObservationDigestState(lastFiredKey: string | null): { ids: Set<string>; idKey: string; sentAt: number | null } | null {
+  if (!lastFiredKey?.startsWith("observation_digest:")) return null;
+  const raw = lastFiredKey.slice("observation_digest:".length);
+  const atIndex = raw.lastIndexOf("@");
+  const idKey = atIndex >= 0 ? raw.slice(0, atIndex) : raw;
+  const sentAtRaw = atIndex >= 0 ? Number(raw.slice(atIndex + 1)) : NaN;
+  return {
+    ids: new Set(idKey.split(",").filter(Boolean)),
+    idKey,
+    sentAt: Number.isFinite(sentAtRaw) ? sentAtRaw : null,
+  };
+}
 
 export const PROACTIVE_RULE_DEFINITIONS: readonly ProactiveRuleDefinition[] = [
   {
@@ -314,28 +328,34 @@ function evaluateRule(options: {
     const delayMs = (rule.config.delayMinutes ?? 20) * 60_000;
     const due = observations
       .filter((item) => item.status === "pending" && item.evidence.length > 0)
-      .filter((item) => {
+      .map((item) => ({ item, summary: summarizeObservation(item)! }))
+      .filter(({ summary }) => {
+        if (!summary) return false;
         if (force) return true;
-        const first = item.evidence[0]!;
-        const anchor = Date.parse(first.receivedAt || first.occurredAt);
-        return Number.isFinite(anchor) && now.getTime() - anchor >= delayMs;
+        return Number.isFinite(summary.lastReceivedMs) && now.getTime() - summary.lastReceivedMs >= delayMs;
       })
-      .sort((left, right) => Date.parse(left.evidence[0]!.occurredAt) - Date.parse(right.evidence[0]!.occurredAt));
+      .sort((left, right) => left.summary.startMs - right.summary.startMs);
     if (!due.length) return null;
-    const firedKey = `observation_digest:${due.map((item) => item.id).sort().join(",")}`;
-    if (!force && rule.lastFiredKey === firedKey) return null;
-    const summary = due
+    const idKey = due.map(({ item }) => item.id).sort().join(",");
+    const prev = parseObservationDigestState(rule.lastFiredKey);
+    if (!force && prev) {
+      const hasNew = due.some(({ item }) => !prev.ids.has(item.id));
+      if (!hasNew || prev.idKey === idKey) return null;
+      if (prev.sentAt !== null && now.getTime() - prev.sentAt < OBSERVATION_DIGEST_COOLDOWN_MS) return null;
+    }
+    const firedKey = `observation_digest:${idKey}@${now.getTime()}`;
+    const summaryText = due
       .slice(0, 5)
-      .map((item) => `${observationTime(item.evidence[0]!).slice(11, 16)} ${item.evidence[0]!.data?.sound === "cry" ? "疑似哭声" : "环境声响"}`)
+      .map(({ summary }) => summary.summaryText)
       .join("、");
     const extra = due.length > 5 ? `等共 ${due.length} 段` : "";
     return {
       firedKey,
-      text: `${name}有 ${due.length} 段设备观察待核对：${summary}${extra}。打开「今天 → 设备观察」可一键标为醒来、喂奶、换尿布、哭闹备注或关联已有手记。`,
-      cards: due.slice(0, 5).map((item) => ({
+      text: `${name}有 ${due.length} 段设备观察待核对：${summaryText}${extra}。打开「今天 → 设备观察」可一键标为醒来、喂奶、换尿布、哭闹备注或关联已有手记。`,
+      cards: due.slice(0, 5).map(({ item, summary }) => ({
         kind: "note",
-        title: `${observationTime(item.evidence[0]!).replace("T", " ")} · ${item.evidence[0]!.data?.sound === "cry" ? "疑似哭声" : "环境声响"}`,
-        detail: `${item.evidence.length} 次信号${item.room ? ` · ${item.room}` : ""}`,
+        title: `${summary.label} · ${summary.sound === "cry" ? "疑似哭声" : "环境声响"}`,
+        detail: `${summary.detailText}${item.room ? ` · ${item.room}` : ""}`,
       })),
     };
   }

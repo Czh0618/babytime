@@ -4,7 +4,10 @@ import { AudioLines, Link2, RefreshCw } from "@lucide/vue";
 import { describeCare } from "../domain/care-records";
 import type { CareObservation, FeedingMethod } from "../domain/care-types";
 import { createId } from "../domain/id";
-import { eventLocalTime, nearbyEntries, observationTime, reviewRequest } from "../domain/observation-review";
+import {
+  eventLocalTime, isObservationSettling, nearbyEntriesInRange, observationTime,
+  reviewRequest, suggestObservationReason, summarizeObservation, type ObservationSummary,
+} from "../domain/observation-review";
 import type { ObservationCandidate, ObservationDecision, ObservationDevice } from "../domain/observations";
 import { ongoingSleep } from "../domain/sleep";
 import { SyncApiError, syncApiRequest, syncState } from "../lib/sync-service";
@@ -27,32 +30,51 @@ const items = ref<ObservationCandidate[]>([]);
 const selectedId = ref("");
 const target = ref("");
 const time = ref("");
-const mode = ref<ReasonMode>("feeding");
+const mode = ref<ReasonMode>("note");
 const feedingMethod = ref<FeedingMethod>("bottle-formula");
 const amountMl = ref("");
 const feedingMinutes = ref("");
 const diaperKind = ref<DiaperKind>("dirty");
-const noteText = ref("哭闹安抚");
+const noteText = ref("闹觉");
 const loading = ref(false);
 const saving = ref(false);
 const error = ref("");
 const info = ref("");
+const nowTick = ref(Date.now());
 const busy = computed(() => loading.value || saving.value);
 const pending = computed(() => items.value.filter(item => item.status === "pending" && item.evidence.length));
+const collecting = computed(() => pending.value.filter(item => isObservationSettling(item, nowTick.value)));
+const readyPending = computed(() => pending.value.filter(item => !isObservationSettling(item, nowTick.value)));
 const history = computed(() => items.value.filter(item =>
   ["accepted", "merged", "ignored"].includes(item.status) && item.evidence.length));
-const current = computed(() => pending.value.find(item => item.id === selectedId.value) ?? pending.value[0]);
+const current = computed(() => pending.value.find(item => item.id === selectedId.value) ?? readyPending.value[0]);
 const evidence = computed(() => current.value?.evidence[0]);
-const deviceName = (item: ObservationCandidate) =>
-  devices.value.find(device => device.id === item.evidence[0]?.deviceId)?.name || "设备";
+const summaryCache = computed(() => {
+  const map = new Map<string, ObservationSummary>();
+  for (const item of items.value) {
+    const summary = summarizeObservation(item);
+    if (summary) map.set(item.id, summary);
+  }
+  return map;
+});
+const summaryOf = (item: ObservationCandidate) => summaryCache.value.get(item.id);
+const deviceLabel = (deviceId: string) =>
+  devices.value.find(device => device.id === deviceId)?.name || "设备";
+const deviceName = (item: ObservationCandidate) => {
+  const ids = summaryOf(item)?.deviceIds ?? (item.evidence[0] ? [item.evidence[0].deviceId] : []);
+  return [...new Set(ids.map(deviceLabel))].join("、") || "设备";
+};
 const relevantDevices = computed(() => devices.value.filter(device =>
   device.status === "active" && (!device.babyId || device.babyId === props.babyId)));
 const gaps = computed(() => relevantDevices.value.flatMap(device => device.gaps.map(gap => ({ ...gap, name: device.name })))
   .sort((left, right) => Date.parse(right.to) - Date.parse(left.to)).slice(0, 3));
 const statusText = { accepted: "已确认记录", merged: "已关联手记", ignored: "已忽略", pending: "待核对", undone: "已撤销", expired: "已过期" };
-const stamp = (item: ObservationCandidate) => observationTime(item.evidence[0]!).replace("T", " ");
-const sound = (item: ObservationCandidate) => item.evidence[0]?.data?.sound === "cry" ? "疑似哭声" : "环境声响";
+const stamp = (item: ObservationCandidate) => summaryOf(item)?.label ?? observationTime(item.evidence[0]!).replace("T", " ");
+const sound = (item: ObservationCandidate) => (summaryOf(item)?.sound ?? item.evidence[0]?.data?.sound) === "cry" ? "疑似哭声" : "环境声响";
+const detailLine = (item: ObservationCandidate) => summaryOf(item)?.detailText ?? `${item.evidence.length} 次信号`;
 const babyName = computed(() => props.profiles.find(baby => baby.id === target.value)?.name || "所选宝宝");
+const currentSummary = computed(() => current.value ? summaryOf(current.value) : undefined);
+const currentSuggestion = computed(() => current.value ? suggestObservationReason(props.entries, target.value, current.value) : undefined);
 
 function hasOngoingSleepAt(babyId: string, localTime: string) {
   if (!babyId || !localTime) return false;
@@ -64,8 +86,9 @@ function hasOngoingSleepAt(babyId: string, localTime: string) {
 
 function quickMatch(item: ObservationCandidate): GrowthEntry | undefined {
   const baby = item.babyId ?? props.babyId;
-  if (!baby || !item.evidence.length) return undefined;
-  return nearbyEntries(props.entries, baby, observationTime(item.evidence[0]!), 20)
+  const summary = summaryOf(item);
+  if (!baby || !summary) return undefined;
+  return nearbyEntriesInRange(props.entries, baby, summary.startAt, summary.endAt, 20)
     .find(entry => Boolean(entry.updatedAt));
 }
 
@@ -73,7 +96,13 @@ const matchedPairs = computed(() => pending.value
   .map(item => ({ item, entry: quickMatch(item) }))
   .filter((pair): pair is { item: ObservationCandidate; entry: GrowthEntry } => Boolean(pair.entry)));
 
-const nearby = computed(() => nearbyEntries(props.entries, target.value, time.value, 30));
+const nearby = computed(() => {
+  const summary = currentSummary.value;
+  if (!summary) return [];
+  const start = time.value || summary.startAt;
+  const end = time.value && time.value !== summary.startAt ? time.value : summary.endAt;
+  return nearbyEntriesInRange(props.entries, target.value, start, end, 30);
+});
 const canWake = computed(() => hasOngoingSleepAt(target.value, time.value));
 const primaryLabel = computed(() => {
   const prefix = current.value?.babyId && current.value.babyId !== target.value ? `改为${babyName.value}并` : "";
@@ -97,24 +126,42 @@ const canSubmit = computed(() => {
 
 let disposed = false;
 let refreshPending = false;
-let retry: { key: string; operationId: string } | undefined;
+const retries = new Map<string, { key: string; operationId: string }>();
+let tickTimer: ReturnType<typeof setInterval> | undefined;
 const live = useObservationLive();
 const revisions = computed(() => live.snapshot.value === null ? null : JSON.stringify(
   live.snapshot.value.devices.map(device => [device.id, device.revision] as const).sort(([left], [right]) => left.localeCompare(right)),
 ));
+watch(() => live.snapshot.value?.serverTime, value => {
+  const parsed = value ? Date.parse(value) : NaN;
+  if (Number.isFinite(parsed)) nowTick.value = parsed;
+});
 
 function syncFormToCurrent() {
   const item = current.value;
   if (!item || !item.evidence.length) return;
+  const summary = summaryOf(item);
   const nextBaby = item.babyId ?? props.babyId;
-  const nextTime = observationTime(item.evidence[0]!);
+  const nextTime = summary?.startAt ?? observationTime(item.evidence[0]!);
+  const suggestion = suggestObservationReason(props.entries, nextBaby, item);
   target.value = nextBaby;
   time.value = nextTime;
-  mode.value = hasOngoingSleepAt(nextBaby, nextTime) ? "sleep" : "feeding";
+  mode.value = suggestion.mode;
   amountMl.value = "";
   feedingMinutes.value = "";
   diaperKind.value = "dirty";
-  noteText.value = "哭闹安抚";
+  noteText.value = suggestion.noteText ?? "闹觉";
+}
+
+function notePresetValue(preset: string) {
+  const summary = currentSummary.value;
+  if (!summary || summary.signalCount <= 1) return preset;
+  const duration = summary.durationMinutes > 0 ? `，约 ${summary.durationMinutes} 分钟` : "";
+  return `${preset}（${summary.spanText}，${summary.signalCount} 次${duration}）`;
+}
+
+function selectNotePreset(preset: string) {
+  noteText.value = notePresetValue(preset);
 }
 
 watch(() => current.value?.id, (id, old) => {
@@ -186,12 +233,16 @@ async function resolveOne(
 ) {
   const request = reviewRequest(item, decision, babyId, capturedAt, "", entry, care);
   const key = JSON.stringify([item.id, request]);
-  if (retry?.key !== key) retry = { key, operationId: createId() };
+  let retry = retries.get(item.id);
+  if (retry?.key !== key) {
+    retry = { key, operationId: createId() };
+    retries.set(item.id, retry);
+  }
   request.operationId = retry.operationId;
   const result = await syncApiRequest<{ candidate: ObservationCandidate; syncNow: number | null }>(
     "POST", `/sync/observations/candidates/${encodeURIComponent(item.id)}/resolve`, request,
   );
-  retry = undefined;
+  retries.delete(item.id);
   return result;
 }
 
@@ -271,8 +322,16 @@ async function batchIgnoreAll() {
 
 watch(revisions, value => { if (value !== null) void refresh(); });
 watch(live.connected, value => { if (value && refreshPending) void refresh(); });
-onMounted(() => { void refresh(); });
-onBeforeUnmount(() => { disposed = true; });
+onMounted(() => {
+  void refresh();
+  tickTimer = setInterval(() => {
+    if (!document.hidden) nowTick.value = Date.now();
+  }, 30_000);
+});
+onBeforeUnmount(() => {
+  disposed = true;
+  if (tickTimer !== undefined) clearInterval(tickTimer);
+});
 </script>
 
 <template>
@@ -280,29 +339,39 @@ onBeforeUnmount(() => { disposed = true; });
     <header>
       <AudioLines :size="18" aria-hidden="true" />
       <strong>设备观察</strong>
-      <span>{{ pending.length ? `${pending.length} 段待核对` : '暂无待核对' }}</span>
+      <span>
+        {{ readyPending.length ? `${readyPending.length} 段待核对` : collecting.length ? `${collecting.length} 段收集中` : '暂无待核对' }}
+        <template v-if="readyPending.length && collecting.length"> · {{ collecting.length }} 段收集中</template>
+      </span>
       <button class="icon-button" type="button" aria-label="刷新设备观察" :disabled="busy" @click="refresh"><RefreshCw :size="16" /></button>
     </header>
     <p v-if="error" role="alert" class="form-error">{{ error }}</p>
     <p v-if="info" role="status">{{ info }}</p>
 
-    <div v-if="matchedPairs.length > 1 || pending.length > 1" class="batch-bar">
+    <details v-if="collecting.length" class="collecting-bar">
+      <summary>正在收集 {{ collecting.length }} 段刚触发的哭声（安静 3 分钟后转为待核对）</summary>
+      <div v-for="item in collecting" :key="item.id" class="row">
+        <span>{{ stamp(item) }} · {{ detailLine(item) }} · {{ deviceName(item) }}</span>
+        <button type="button" class="button button-ghost" :disabled="busy" @click="selectedId = item.id">提前处理</button>
+      </div>
+    </details>
+
+    <div v-if="matchedPairs.length > 1 || readyPending.length > 1" class="batch-bar">
       <button v-if="matchedPairs.length > 1" type="button" class="button button-primary" :disabled="busy" @click="batchLinkMatched">
         <Link2 :size="15" aria-hidden="true" /> 一键关联已匹配（{{ matchedPairs.length }} 段）
       </button>
-      <button v-if="pending.length > 1" type="button" class="button button-ghost" :disabled="busy" @click="batchIgnoreAll">
+      <button v-if="readyPending.length > 1" type="button" class="button button-ghost" :disabled="busy" @click="batchIgnoreAll">
         全部忽略（{{ pending.length }} 段）
       </button>
     </div>
 
-    <div v-if="pending.length" class="period-list">
-      <article v-for="item in pending" :key="item.id" class="period-card" :class="{ active: current?.id === item.id }">
+    <div v-if="readyPending.length || (current && collecting.some(item => item.id === current?.id))" class="period-list">
+      <article v-for="item in (current && collecting.some(c => c.id === current?.id) ? [current, ...readyPending] : readyPending)" :key="item.id" class="period-card" :class="{ active: current?.id === item.id }">
         <div class="period-head">
           <div class="period-meta">
             <strong>{{ stamp(item) }} · {{ sound(item) }}</strong>
             <small>
-              {{ deviceName(item) }}{{ item.room ? ` · ${item.room}` : '' }} ·
-              {{ item.evidence.length > 1 ? `${item.evidence.length} 次持续信号` : '1 次短暂信号' }}
+              {{ deviceName(item) }}{{ item.room ? ` · ${item.room}` : '' }} · {{ detailLine(item) }}
             </small>
           </div>
           <button
@@ -332,25 +401,26 @@ onBeforeUnmount(() => { disposed = true; });
         </div>
 
         <template v-if="current?.id === item.id && evidence">
+          <p v-if="currentSuggestion" class="suggestion-hint">建议：{{ currentSuggestion.reason }}</p>
           <details>
-            <summary>查看 {{ current.evidence.length }} 次信号</summary>
+            <summary>查看 {{ current.evidence.length }} 次原始信号</summary>
             <p v-for="signal in current.evidence" :key="signal.id">
-              发生于 {{ observationTime(signal).replace("T", " ") }} · 收到于 {{ eventLocalTime(signal.receivedAt, signal.timeZone).replace("T", " ") }}
+              {{ (currentSummary?.deviceIds.length ?? 0) > 1 ? `${deviceLabel(signal.deviceId)} · ` : '' }}发生于 {{ observationTime(signal).replace("T", " ") }} · 收到于 {{ eventLocalTime(signal.receivedAt, signal.timeZone).replace("T", " ") }}
             </p>
           </details>
 
           <div class="reason-tabs" role="radiogroup" aria-label="核对原因">
             <button type="button" class="chip" :class="{ selected: mode === 'sleep' }" :aria-pressed="mode === 'sleep'" @click="mode = 'sleep'">
-              醒来{{ canWake ? " · 推荐" : "" }}
+              醒来{{ currentSuggestion?.mode === 'sleep' ? " · 推荐" : "" }}
             </button>
             <button type="button" class="chip" :class="{ selected: mode === 'feeding' }" :aria-pressed="mode === 'feeding'" @click="mode = 'feeding'">
-              喂奶
+              喂奶{{ currentSuggestion?.mode === 'feeding' ? " · 推荐" : "" }}
             </button>
             <button type="button" class="chip" :class="{ selected: mode === 'diaper' }" :aria-pressed="mode === 'diaper'" @click="mode = 'diaper'">
               换尿布
             </button>
             <button type="button" class="chip" :class="{ selected: mode === 'note' }" :aria-pressed="mode === 'note'" @click="mode = 'note'">
-              哭闹备注
+              哭闹备注{{ currentSuggestion?.mode === 'note' ? " · 推荐" : "" }}
             </button>
           </div>
 
@@ -392,7 +462,7 @@ onBeforeUnmount(() => { disposed = true; });
 
           <div v-else class="note-editor">
             <div class="reason-tabs">
-              <button v-for="preset in NOTE_PRESETS" :key="preset" type="button" class="chip" :class="{ selected: noteText === preset }" @click="noteText = preset">
+              <button v-for="preset in NOTE_PRESETS" :key="preset" type="button" class="chip" :class="{ selected: noteText === preset || noteText.startsWith(`${preset}（`) }" @click="selectNotePreset(preset)">
                 {{ preset }}
               </button>
             </div>
@@ -418,7 +488,7 @@ onBeforeUnmount(() => { disposed = true; });
           </div>
         </template>
       </article>
-      <small>夜里没空处理也没关系：记录会保留在云端，白天超过 20 分钟自动归入家庭待办，夜间免打扰结束后合并提醒。</small>
+      <small>5 分钟内的断续哭声与同宝宝/同房间多台设备的同一场哭声会自动合并；刚响起时先收集中，超过 20 分钟仍未处理再汇总提醒（每 60 分钟最多合并提醒一次，夜间免打扰静默）。</small>
     </div>
 
     <small v-if="relevantDevices.some(item => item.coverage === 'unknown')">部分设备没有心跳数据，无法确认持续在线。</small>
@@ -456,6 +526,9 @@ header button { margin-left: auto; }
 .match-highlight span { display: inline-flex; align-items: center; gap: 6px; flex: 1 1 180px; font-size: 13px; flex-wrap: wrap; }
 .chip { min-height: 38px; padding: 6px 12px; border-radius: 999px; border: 1px solid color-mix(in srgb, currentColor 25%, transparent); background: var(--surface); color: var(--ink); font: inherit; font-size: 13px; cursor: pointer; }
 .chip.selected { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+.collecting-bar { padding: 8px 12px; border-radius: 12px; background: var(--tint); color: var(--muted); }
+.collecting-bar summary { color: var(--muted); padding: 4px 0; min-height: 32px; font-size: 13px; }
+.suggestion-hint { font-size: 13px; opacity: 0.92; padding: 6px 10px; border-radius: 10px; background: color-mix(in srgb, var(--surface) 60%, transparent); }
 .hint-warn { font-size: 13px; opacity: 0.9; }
 summary { cursor: pointer; min-height: 44px; padding: 11px 0; }
 p, .row, summary { font-size: 14px; margin: 0; }

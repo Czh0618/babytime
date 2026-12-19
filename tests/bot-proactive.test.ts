@@ -280,5 +280,30 @@ test("待核对设备观察超过延迟时长后归入家庭待办，夜间免�
   const after20 = await runProactiveTick(dayDeps, new Date(dayStart.getTime() + 20 * 60_000));
   assert.equal(after20.length, 1);
   assert.match(after20[0]!.content, /1 段设备观察待核对/);
+
+  // 仍在持续哭声中（末次信号未满 20 分钟）不抢跑推送
+  const ongoingEpisode = {
+    id: "c4", babyId: "b1", room: null, version: 1, status: "pending" as const, recordId: null,
+    evidence: [
+      { id: "ev-c4-1", deviceId: "d1", eventId: "e-c4-1", bindingVersion: 1, kind: "sound" as const,
+        occurredAt: "2026-12-14T06:00:00Z", receivedAt: "2026-12-14T06:00:05Z", timeZone: "Asia/Shanghai", data: { sound: "cry" as const } },
+      { id: "ev-c4-2", deviceId: "d1", eventId: "e-c4-2", bindingVersion: 1, kind: "sound" as const,
+        occurredAt: "2026-12-14T06:08:00Z", receivedAt: "2026-12-14T06:08:05Z", timeZone: "Asia/Shanghai", data: { sound: "cry" as const } },
+      { id: "ev-c4-3", deviceId: "d1", eventId: "e-c4-3", bindingVersion: 1, kind: "sound" as const,
+        occurredAt: "2026-12-14T06:16:00Z", receivedAt: "2026-12-14T06:16:05Z", timeZone: "Asia/Shanghai", data: { sound: "cry" as const } },
+    ],
+  };
+  const episodeDeps = { botStore, loadData: store.botData, pendingObservations: () => [ongoingEpisode] };
+  // 距离首次信号 22 分钟，但距离末次信号仅 6 分钟
+  assert.equal((await runProactiveTick(episodeDeps, new Date("2026-12-14T06:22:00Z"))).length, 0);
+  // 距离上次 14:20 推送不足 60 分钟冷却，即使已满 20 分钟也节流不刷屏
+  assert.equal((await runProactiveTick(episodeDeps, new Date("2026-12-14T06:40:00Z"))).length, 0);
+  // 超过 60 分钟冷却后汇总推送，包含时间跨度与次数
+  const afterCooldown = await runProactiveTick(episodeDeps, new Date("2026-12-14T07:21:00Z"));
+  assert.equal(afterCooldown.length, 1);
+  assert.match(afterCooldown[0]!.content, /14:00–14:16 疑似哭声（3 次，约 16 分钟）/);
+  // 积压缩小不重推
+  const shrunkDeps = { botStore, loadData: store.botData, pendingObservations: () => [] };
+  assert.equal((await runProactiveTick(shrunkDeps, new Date("2026-12-14T08:30:00Z"))).length, 0);
   store.close();
 });

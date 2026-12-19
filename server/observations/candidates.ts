@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { groupSoundEvents } from "../../src/domain/sound-events.ts";
+import { groupSoundEvents, soundGapMs } from "../../src/domain/sound-events.ts";
 import { eventLocalTime } from "../../src/domain/observation-review.ts";
 import { ongoingSleep } from "../../src/domain/sleep.ts";
 import type { CareObservation } from "../../src/domain/care-types.ts";
@@ -187,14 +187,40 @@ export function resolveCandidate(store: ObservationStore, loadData: () => BotDat
   });
 }
 
-export function regroupPendingSounds(store: ObservationStore, deviceId: string, bindingVersion: number, gaps: Array<{ deviceId: string; from: string; to: string }>) {
-  const rows = store.db.prepare(`select e.id,e.event_id,e.kind,e.occurred_at,e.body,ce.candidate_id,c.baby_id,c.room,c.version,c.rowid as candidate_order
+export function regroupPendingSounds(
+  store: ObservationStore,
+  device: { id: string; binding_version: number; baby_id: string | null; room: string | null },
+  now: number,
+) {
+  const scopeClause = device.baby_id !== null
+    ? "or (e.kind='sound' and json_extract(e.body,'$.data.sound')='cry' and c.baby_id=?)"
+    : device.room !== null
+      ? "or (e.kind='sound' and json_extract(e.body,'$.data.sound')='cry' and c.baby_id is null and c.room=?)"
+      : "";
+  const params = device.baby_id !== null
+    ? [device.id, device.binding_version, device.baby_id]
+    : device.room !== null
+      ? [device.id, device.binding_version, device.room]
+      : [device.id, device.binding_version];
+  const rows = store.db.prepare(`select e.id,e.device_id,e.binding_version,e.event_id,e.kind,e.occurred_at,e.body,ce.candidate_id,c.baby_id,c.room,c.version,c.rowid as candidate_order
     from observation_events e join observation_candidate_events ce on ce.event_id=e.id
     join observation_candidates c on c.id=ce.candidate_id
-    where e.device_id=? and e.binding_version=? and e.kind='sound' and e.body is not null and c.status='pending'`).all(deviceId, bindingVersion) as Row[];
+    where e.kind='sound' and e.body is not null and c.status='pending'
+      and ((e.device_id=? and e.binding_version=?) ${scopeClause})`).all(...params) as Row[];
   if (!rows.length) return;
-  const events = rows.map((row) => ({ ...JSON.parse(row.body), id: row.id, candidateId: row.candidate_id, deviceId, bindingVersion }));
-  const groups = groupSoundEvents(events, 60_000, gaps);
+  const deviceIds = [...new Set(rows.map((row) => row.device_id as string))];
+  const gaps = deviceIds.flatMap((id) =>
+    (getDevice(store, id, now)?.gaps ?? []).map((gap) => ({ deviceId: id, ...gap })));
+  const events = rows.map((row) => ({
+    ...JSON.parse(row.body),
+    id: row.id,
+    candidateId: row.candidate_id,
+    deviceId: row.device_id,
+    bindingVersion: row.binding_version,
+    babyId: row.baby_id,
+    room: row.room,
+  }));
+  const groups = groupSoundEvents(events, undefined, gaps, { crossDeviceCry: true, gapFor: soundGapMs });
   const byCandidate = new Map<string, Row[]>();
   const byEvent = new Map<string, Row>();
   for (const row of rows) {

@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { nearbyEntries, observationTime, reviewRequest } from "../src/domain/observation-review.ts";
+import {
+  isObservationSettling, nearbyEntries, nearbyEntriesInRange, observationTime,
+  reviewRequest, suggestObservationReason, summarizeObservation,
+} from "../src/domain/observation-review.ts";
 import type { ObservationCandidate } from "../src/domain/observations.ts";
 import type { GrowthEntry } from "../src/types.ts";
 
@@ -41,4 +44,55 @@ test("房间候选必须指定宝宝，调整归属或时间使用显式操作�
   const twentyFiveLater = { ...milk, id: "late", capturedAt: "2026-12-13T02:38" };
   assert.deepEqual(nearbyEntries([milk, twentyFiveLater], "a", time, 20).map(e => e.id), ["milk"]);
   assert.deepEqual(nearbyEntries([milk, twentyFiveLater], "a", time, 30).map(e => e.id), ["milk", "late"]);
+});
+
+test("观察汇总跨度、冷静期、区间匹配与原因推荐", () => {
+  const episode: ObservationCandidate = {
+    id: "ep", version: 1, babyId: "a", room: "卧室", status: "pending", recordId: null,
+    evidence: [
+      { id: "e3", deviceId: "dad", eventId: "s3", bindingVersion: 1, kind: "sound", timeZone: "Asia/Shanghai",
+        occurredAt: "2026-12-12T18:21:00Z", receivedAt: "2026-12-12T18:21:05Z", data: { sound: "cry" } },
+      { id: "e1", deviceId: "mom", eventId: "s1", bindingVersion: 1, kind: "sound", timeZone: "Asia/Shanghai",
+        occurredAt: "2026-12-12T18:13:00Z", receivedAt: "2026-12-12T18:13:05Z", data: { sound: "cry" } },
+      { id: "e2", deviceId: "mom", eventId: "s2", bindingVersion: 1, kind: "sound", timeZone: "Asia/Shanghai",
+        occurredAt: "2026-12-12T18:17:00Z", receivedAt: "2026-12-12T18:17:05Z", data: { sound: "cry" } },
+    ],
+  };
+  const summary = summarizeObservation(episode)!;
+  assert.equal(summary.spanText, "02:13–02:21");
+  assert.equal(summary.durationMinutes, 8);
+  assert.equal(summary.signalCount, 3);
+  assert.deepEqual(summary.deviceIds, ["mom", "dad"]);
+  assert.equal(summary.summaryText, "02:13–02:21 疑似哭声（3 次，约 8 分钟）");
+
+  assert.equal(isObservationSettling(episode, Date.parse("2026-12-12T18:22:30Z")), true);
+  assert.equal(isObservationSettling(episode, Date.parse("2026-12-12T18:25:00Z")), false);
+
+  const lateFeed: GrowthEntry = { ...milk, id: "late-feed", capturedAt: "2026-12-13T02:38" };
+  assert.deepEqual(nearbyEntriesInRange([lateFeed], "a", summary.startAt, summary.endAt, 20).map(e => e.id), ["late-feed"]);
+
+  const asleep: GrowthEntry = { ...milk, id: "asleep", capturedAt: "2026-12-13T00:10",
+    care: { kind: "sleep", sleepState: "asleep", sourceText: "睡着" } };
+  assert.equal(suggestObservationReason([asleep], "a", episode).mode, "sleep");
+
+  const justFed: GrowthEntry = { ...milk, id: "just-fed", capturedAt: "2026-12-13T01:55" };
+  const afterFeed = suggestObservationReason([justFed], "a", episode);
+  assert.equal(afterFeed.mode, "note");
+  assert.equal(afterFeed.notePreset, "闹觉");
+  assert.match(afterFeed.noteText ?? "", /02:13–02:21/);
+  assert.match(afterFeed.reason, /刚喂奶/);
+
+  const longAgoFed: GrowthEntry = { ...milk, id: "old-fed", capturedAt: "2026-12-12T23:00" };
+  assert.equal(suggestObservationReason([longAgoFed], "a", episode).mode, "feeding");
+
+  const regularFeeds: GrowthEntry[] = [
+    { ...milk, id: "f1", capturedAt: "2026-12-12T17:00" },
+    { ...milk, id: "f2", capturedAt: "2026-12-12T19:00" },
+    { ...milk, id: "f3", capturedAt: "2026-12-12T21:00" },
+    { ...milk, id: "f4", capturedAt: "2026-12-12T23:00" },
+  ];
+  const refSuggestion = suggestObservationReason(regularFeeds, "a", episode);
+  assert.equal(refSuggestion.mode, "feeding");
+  assert.match(refSuggestion.reason, /已过近期参考喂奶窗口/);
+  assert.match(refSuggestion.reason, /193 分钟/);
 });

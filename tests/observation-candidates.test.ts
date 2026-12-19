@@ -154,6 +154,31 @@ test("连续同类声音合并证据，乱序与重放不重复，已处理候�
   } finally { await h.close(); }
 });
 
+test("同宝宝两台设备 5 分钟内哭声合并为一条候选，处理后冷却 5 分钟不重复弹出", async () => {
+  const h = await observationHarness();
+  try {
+    const mom = await h.pair({ name: "妈妈手机", babyId: "baby-a" });
+    const dad = await h.pair({ name: "爸爸手机", babyId: "baby-a" });
+    await h.call("/sync/observations", "POST", { ...h.event("m1"), occurredAt: "2026-12-12T11:50:00Z" }, mom.token);
+    await h.call("/sync/observations", "POST", { ...h.event("d1"), occurredAt: "2026-12-12T11:53:00Z" }, dad.token);
+    let items = (await h.call("/sync/observations/candidates")).body.candidates;
+    assert.equal(items.length, 1);
+    assert.equal(items[0].evidence.length, 2);
+    assert.deepEqual(items[0].evidence.map((e: { deviceId: string }) => e.deviceId).sort(), [dad.device.id, mom.device.id].sort());
+
+    const resolved = await h.call(`/sync/observations/candidates/${items[0].id}/resolve`, "POST", {
+      version: items[0].version, operationId: "settle-cry", decision: "ignore",
+    });
+    assert.equal(resolved.status, 200);
+
+    await h.call("/sync/observations", "POST", { ...h.event("d2"), occurredAt: "2026-12-12T11:56:00Z" }, dad.token);
+    assert.equal((await h.call("/sync/observations/candidates")).body.candidates.length, 1);
+
+    await h.call("/sync/observations", "POST", { ...h.event("m2"), occurredAt: "2026-12-12T11:59:30Z" }, mom.token);
+    assert.equal((await h.call("/sync/observations/candidates")).body.candidates.length, 2);
+  } finally { await h.close(); }
+});
+
 test("声音只能确认结束正在进行的睡眠，已结束不能产生第二次醒来", async () => {
   const h = await observationHarness();
   try {
