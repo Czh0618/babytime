@@ -392,3 +392,108 @@ test("并发重放同一确认只更新一次，记录删除后不能撤销覆�
     assert.equal(h.store.botData().entries.length, 0);
   } finally { await h.close(); }
 });
+
+test("多段观察原子合并结算只生成一条记录，支持幂等重放、安全撤销与冲突回滚", async () => {
+  const h = await observationHarness();
+  try {
+    const { token } = await h.pair();
+    await h.call("/sync/observations", "POST", { ...h.event("b1"), occurredAt: "2026-12-12T10:00:00Z" }, token);
+    await h.call("/sync/observations", "POST", { ...h.event("b2"), occurredAt: "2026-12-12T10:12:00Z" }, token);
+    await h.call("/sync/observations", "POST", { ...h.event("b3"), occurredAt: "2026-12-12T10:25:00Z" }, token);
+    const list = ((await h.call("/sync/observations/candidates")).body.candidates as Array<{ id: string; version: number; evidence: Array<{ occurredAt: string }> }>)
+      .sort((a, b) => Date.parse(a.evidence[0]!.occurredAt) - Date.parse(b.evidence[0]!.occurredAt));
+    assert.equal(list.length, 3);
+
+    // 重复 ID 拒绝
+    const dup = await h.call("/sync/observations/candidates/resolve-batch", "POST", {
+      operationId: "batch-dup",
+      items: [{ id: list[0]!.id, version: list[0]!.version }, { id: list[0]!.id, version: list[0]!.version }],
+      decision: "ignore",
+    });
+    assert.equal(dup.status, 400);
+
+    // 任一版本过期时整批原子回滚，不写入记录
+    const stale = await h.call("/sync/observations/candidates/resolve-batch", "POST", {
+      operationId: "batch-stale",
+      items: [{ id: list[0]!.id, version: list[0]!.version }, { id: list[1]!.id, version: list[1]!.version + 9 }],
+      decision: "accept",
+      care: { kind: "note", sourceText: "闹觉（18:00–18:12，2 次，约 12 分钟）" },
+    });
+    assert.equal(stale.status, 409);
+    assert.equal(h.store.botData().entries.length, 0);
+    assert.ok((await h.call("/sync/observations/candidates")).body.candidates.every((item: { status: string }) => item.status === "pending"));
+
+    // 正常合并为一条正式备注，幂等重放不重复写入
+    const payload = {
+      operationId: "batch-note-1",
+      items: list.map((item) => ({ id: item.id, version: item.version })),
+      decision: "accept",
+      care: { kind: "note", sourceText: "闹觉（18:00–18:25，3 次，约 25 分钟）" },
+    };
+    const saved = await h.call("/sync/observations/candidates/resolve-batch", "POST", payload);
+    assert.equal(saved.status, 200);
+    assert.equal(h.store.botData().entries.length, 1);
+    assert.equal(h.store.botData().entries[0]!.note, "闹觉（18:00–18:25，3 次，约 25 分钟）");
+    assert.equal(saved.body.candidates.filter((c: { status: string }) => c.status === "accepted").length, 1);
+    assert.equal(saved.body.candidates.filter((c: { status: string }) => c.status === "merged").length, 2);
+    assert.deepEqual((await h.call("/sync/observations/candidates/resolve-batch", "POST", payload)).body, saved.body);
+    assert.equal(h.store.botData().entries.length, 1);
+
+    // 撤销从属候选不删除共享记录；撤销主候选安全删除记录
+    const primary = saved.body.candidates.find((c: { status: string }) => c.status === "accepted");
+    const secondary = saved.body.candidates.find((c: { status: string }) => c.status === "merged");
+    const undoSecondary = await h.call(`/sync/observations/candidates/${secondary.id}/resolve`, "POST", {
+      version: secondary.version, operationId: "undo-sec", decision: "undo",
+    });
+    assert.equal(undoSecondary.status, 200);
+    assert.equal(h.store.botData().entries.length, 1);
+
+    const undoPrimary = await h.call(`/sync/observations/candidates/${primary.id}/resolve`, "POST", {
+      version: primary.version, operationId: "undo-pri", decision: "undo",
+    });
+    assert.equal(undoPrimary.status, 200);
+    assert.equal(h.store.botData().entries.length, 0);
+  } finally { await h.close(); }
+});
+
+test("批量关联手记与批量忽略，且到期清理同步清除批量重放中的证据正文", async () => {
+  const h = await observationHarness();
+  try {
+    const manual = { id: "m-entry", babyId: "baby-a", title: "喂奶", note: "", capturedAt: "2026-12-12T18:10", tag: "喂奶", milestone: false, favorite: false, care: { kind: "feeding", amountMl: 120, sourceText: "奶" }, updatedAt: "2026-12-12T10:15:00Z" };
+    h.store.push({ deviceId: "family", records: [{ kind: "entry", id: manual.id, payload: manual }] });
+    const { token } = await h.pair();
+    await h.call("/sync/observations", "POST", { ...h.event("lm1"), occurredAt: "2026-12-12T10:00:00Z" }, token);
+    await h.call("/sync/observations", "POST", { ...h.event("lm2"), occurredAt: "2026-12-12T10:20:00Z" }, token);
+    const list = (await h.call("/sync/observations/candidates")).body.candidates as Array<{ id: string; version: number }>;
+
+    const merged = await h.call("/sync/observations/candidates/resolve-batch", "POST", {
+      operationId: "batch-merge-manual",
+      items: list.map((item) => ({ id: item.id, version: item.version })),
+      decision: "merge",
+      babyId: "baby-a",
+      recordId: manual.id,
+      recordUpdatedAt: manual.updatedAt,
+    });
+    assert.equal(merged.status, 200);
+    assert.ok(merged.body.candidates.every((c: { status: string; recordId: string }) => c.status === "merged" && c.recordId === manual.id));
+    assert.equal(h.store.botData().entries.length, 1);
+
+    await h.call("/sync/observations", "POST", { ...h.event("ig1"), occurredAt: "2026-12-12T11:00:00Z" }, token);
+    await h.call("/sync/observations", "POST", { ...h.event("ig2"), occurredAt: "2026-12-12T11:15:00Z" }, token);
+    const pending = ((await h.call("/sync/observations/candidates")).body.candidates as Array<{ id: string; version: number; status: string }>)
+      .filter((item) => item.status === "pending");
+    const igPayload = {
+      operationId: "batch-ignore-privacy",
+      items: pending.map((item) => ({ id: item.id, version: item.version })),
+      decision: "ignore",
+    };
+    assert.equal((await h.call("/sync/observations/candidates/resolve-batch", "POST", igPayload)).status, 200);
+
+    h.advance(91 * 86400000);
+    await h.call("/sync/observations/cleanup", "POST", {});
+    const replay = await h.call("/sync/observations/candidates/resolve-batch", "POST", igPayload);
+    assert.equal(replay.status, 200);
+    assert.ok(replay.body.candidates.every((c: { evidence: unknown[] }) => c.evidence.length === 0));
+    assert.equal(h.store.db.prepare("select response from observation_operations where operation_id='batch-ignore-privacy'").get()?.response?.toString().includes("cry"), false);
+  } finally { await h.close(); }
+});

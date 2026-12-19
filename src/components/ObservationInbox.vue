@@ -5,8 +5,9 @@ import { describeCare } from "../domain/care-records";
 import type { CareObservation, FeedingMethod } from "../domain/care-types";
 import { createId } from "../domain/id";
 import {
-  eventLocalTime, isObservationSettling, nearbyEntriesInRange, observationTime,
-  reviewRequest, suggestObservationReason, summarizeObservation, type ObservationSummary,
+  batchReviewRequest, eventLocalTime, formatObservationNote, isObservationSettling,
+  nearbyEntriesInRange, observationTime, reviewRequest, suggestObservationReason,
+  summarizeObservation, summarizeObservationBatch, type ObservationSummary,
 } from "../domain/observation-review";
 import type { ObservationCandidate, ObservationDecision, ObservationDevice } from "../domain/observations";
 import { ongoingSleep } from "../domain/sleep";
@@ -28,6 +29,8 @@ const NOTE_PRESETS = ["闹觉", "求抱抱", "肠胀气", "吐奶", "哭闹安�
 const devices = ref<ObservationDevice[]>([]);
 const items = ref<ObservationCandidate[]>([]);
 const selectedId = ref("");
+const checkedIds = ref<string[]>([]);
+const batchMode = ref(false);
 const target = ref("");
 const time = ref("");
 const mode = ref<ReasonMode>("note");
@@ -49,6 +52,9 @@ const history = computed(() => items.value.filter(item =>
   ["accepted", "merged", "ignored"].includes(item.status) && item.evidence.length));
 const current = computed(() => pending.value.find(item => item.id === selectedId.value) ?? readyPending.value[0]);
 const evidence = computed(() => current.value?.evidence[0]);
+const checkedItems = computed(() => pending.value.filter(item => checkedIds.value.includes(item.id)));
+const isBatchEditing = computed(() => batchMode.value && checkedItems.value.length >= 2);
+const batchSummary = computed(() => checkedItems.value.length >= 2 ? summarizeObservationBatch(checkedItems.value) : null);
 const summaryCache = computed(() => {
   const map = new Map<string, ObservationSummary>();
   for (const item of items.value) {
@@ -97,7 +103,7 @@ const matchedPairs = computed(() => pending.value
   .filter((pair): pair is { item: ObservationCandidate; entry: GrowthEntry } => Boolean(pair.entry)));
 
 const nearby = computed(() => {
-  const summary = currentSummary.value;
+  const summary = isBatchEditing.value ? batchSummary.value : currentSummary.value;
   if (!summary) return [];
   const start = time.value || summary.startAt;
   const end = time.value && time.value !== summary.startAt ? time.value : summary.endAt;
@@ -105,6 +111,13 @@ const nearby = computed(() => {
 });
 const canWake = computed(() => hasOngoingSleepAt(target.value, time.value));
 const primaryLabel = computed(() => {
+  if (isBatchEditing.value) {
+    const count = checkedItems.value.length;
+    if (mode.value === "sleep") return `合并 ${count} 段并确认醒来`;
+    if (mode.value === "feeding") return `合并 ${count} 段并记喂奶`;
+    if (mode.value === "diaper") return `合并 ${count} 段并记换尿布`;
+    return `合并 ${count} 段并记哭闹备注`;
+  }
   const prefix = current.value?.babyId && current.value.babyId !== target.value ? `改为${babyName.value}并` : "";
   if (mode.value === "sleep") return `${prefix}确认醒来`;
   if (mode.value === "feeding") return `${prefix}记喂奶`;
@@ -153,11 +166,46 @@ function syncFormToCurrent() {
   noteText.value = suggestion.noteText ?? "闹觉";
 }
 
+function toggleChecked(id: string) {
+  if (checkedIds.value.includes(id)) {
+    checkedIds.value = checkedIds.value.filter(other => other !== id);
+    if (checkedIds.value.length < 2 && batchMode.value) closeBatchEdit();
+  } else {
+    checkedIds.value = [...checkedIds.value, id];
+  }
+}
+
+function closeBatchEdit() {
+  if (!batchMode.value) return;
+  batchMode.value = false;
+  syncFormToCurrent();
+}
+
+function clearChecked() {
+  checkedIds.value = [];
+  closeBatchEdit();
+}
+
+function startBatchEdit() {
+  if (checkedItems.value.length < 2 || !batchSummary.value) return;
+  const combined = batchSummary.value;
+  const nextBaby = checkedItems.value.find(item => item.babyId)?.babyId ?? props.babyId;
+  target.value = nextBaby;
+  time.value = combined.startAt;
+  const suggestion = suggestObservationReason(props.entries, nextBaby, {
+    ...checkedItems.value[0]!,
+    evidence: checkedItems.value.flatMap(item => item.evidence),
+  });
+  mode.value = suggestion.mode;
+  amountMl.value = "";
+  feedingMinutes.value = "";
+  diaperKind.value = "dirty";
+  noteText.value = formatObservationNote(suggestion.notePreset ?? "闹觉", combined);
+  batchMode.value = true;
+}
+
 function notePresetValue(preset: string) {
-  const summary = currentSummary.value;
-  if (!summary || summary.signalCount <= 1) return preset;
-  const duration = summary.durationMinutes > 0 ? `，约 ${summary.durationMinutes} 分钟` : "";
-  return `${preset}（${summary.spanText}，${summary.signalCount} 次${duration}）`;
+  return formatObservationNote(preset, isBatchEditing.value ? batchSummary.value : currentSummary.value);
 }
 
 function selectNotePreset(preset: string) {
@@ -211,6 +259,9 @@ async function refresh() {
     const response = await syncApiRequest<{ candidates: ObservationCandidate[] }>("GET", path);
     if (!disposed) {
       items.value = response.candidates;
+      const pendingSet = new Set(response.candidates.filter(item => item.status === "pending" && item.evidence.length).map(item => item.id));
+      checkedIds.value = checkedIds.value.filter(id => pendingSet.has(id));
+      if (checkedIds.value.length < 2) batchMode.value = false;
       if (current.value && !time.value) syncFormToCurrent();
     }
   } catch (cause) {
@@ -297,23 +348,82 @@ async function batchLinkMatched() {
   }
 }
 
+async function resolveBatch(
+  batchItems: ObservationCandidate[],
+  decision: Exclude<ObservationDecision, "undo">,
+  babyId: string,
+  capturedAt: string,
+  entry?: GrowthEntry,
+  care?: CareObservation,
+) {
+  const request = batchReviewRequest(batchItems, decision, babyId, capturedAt, "", entry, care);
+  const batchKey = `batch:${batchItems.map(item => `${item.id}@${item.version}`).sort().join(",")}`;
+  const key = JSON.stringify([batchKey, request]);
+  let retry = retries.get(batchKey);
+  if (retry?.key !== key) {
+    retry = { key, operationId: createId() };
+    retries.set(batchKey, retry);
+  }
+  request.operationId = retry.operationId;
+  const result = await syncApiRequest<{ candidates: ObservationCandidate[]; recordId: string | null; syncNow: number | null }>(
+    "POST", "/sync/observations/candidates/resolve-batch", request,
+  );
+  retries.delete(batchKey);
+  return result;
+}
+
+async function decideBatch(decision: Exclude<ObservationDecision, "undo">, entry?: GrowthEntry) {
+  if (busy.value || disposed || checkedItems.value.length < 2) return;
+  error.value = "";
+  info.value = "";
+  saving.value = true;
+  let reload = false;
+  try {
+    const batch = [...checkedItems.value];
+    const baby = entry?.babyId ?? target.value ?? batch.find(item => item.babyId)?.babyId ?? props.babyId;
+    const at = time.value || batchSummary.value?.startAt || "";
+    const care = decision === "accept" || decision === "adjust" ? buildCare() : undefined;
+    const result = await resolveBatch(batch, decision, baby, at, entry, care);
+    if (disposed) return;
+    const updated = new Map(result.candidates.map(item => [item.id, item]));
+    items.value = items.value.map(other => updated.get(other.id) ?? other);
+    clearChecked();
+    info.value = decision === "ignore"
+      ? `已批量忽略 ${result.candidates.length} 段待核对观察。`
+      : decision === "merge"
+        ? `已将 ${result.candidates.length} 段观察合并关联到同一条手记。`
+        : `已将 ${result.candidates.length} 段观察合并为 1 条记录。`;
+    if (result.syncNow !== null) {
+      await props.sync();
+      if (syncState.value.error || !navigator.onLine) info.value += "，本机记录待同步";
+    }
+    reload = true;
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : "合并处理失败，请刷新后再试。";
+    if (cause instanceof SyncApiError && cause.outcome === "unknown") error.value += " 结果待核实，重试将沿用同一次操作。";
+  } finally {
+    saving.value = false;
+    if (reload || refreshPending) await refresh();
+  }
+}
+
 async function batchIgnoreAll() {
   if (busy.value || disposed || pending.value.length < 2) return;
   if (!window.confirm(`确定忽略全部 ${pending.value.length} 段待核对观察？后续仍可在「已处理的观察」里逐条撤销。`)) return;
   error.value = "";
   info.value = "";
   saving.value = true;
-  let ignored = 0;
   try {
-    for (const item of [...pending.value]) {
-      const result = await resolveOne(item, "ignore", "", "");
-      if (disposed) return;
-      items.value = items.value.map(other => other.id === item.id ? result.candidate : other);
-      ignored++;
-    }
-    info.value = `已批量忽略 ${ignored} 段待核对观察。`;
+    const batch = [...pending.value];
+    const result = await resolveBatch(batch, "ignore", "", "");
+    if (disposed) return;
+    const updated = new Map(result.candidates.map(item => [item.id, item]));
+    items.value = items.value.map(other => updated.get(other.id) ?? other);
+    clearChecked();
+    info.value = `已批量忽略 ${result.candidates.length} 段待核对观察。`;
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : "批量忽略中断，请刷新后检查。";
+    if (cause instanceof SyncApiError && cause.outcome === "unknown") error.value += " 结果待核实，重试将沿用同一次操作。";
   } finally {
     saving.value = false;
     await refresh();
@@ -356,7 +466,22 @@ onBeforeUnmount(() => {
       </div>
     </details>
 
-    <div v-if="matchedPairs.length > 1 || readyPending.length > 1" class="batch-bar">
+    <div v-if="checkedItems.length >= 2" class="batch-bar batch-selected">
+      <span>
+        已选 {{ checkedItems.length }} 段<template v-if="batchSummary">（{{ batchSummary.spanText }} · {{ batchSummary.signalCount }} 次）</template>
+      </span>
+      <button type="button" class="button button-primary" :disabled="busy" @click="startBatchEdit">
+        合并处理为一条
+      </button>
+      <button type="button" class="button button-secondary" :disabled="busy" @click="decideBatch('ignore')">
+        批量忽略
+      </button>
+      <button type="button" class="button button-ghost" :disabled="busy" @click="clearChecked">
+        取消选择
+      </button>
+    </div>
+
+    <div v-else-if="matchedPairs.length > 1 || readyPending.length > 1" class="batch-bar">
       <button v-if="matchedPairs.length > 1" type="button" class="button button-primary" :disabled="busy" @click="batchLinkMatched">
         <Link2 :size="15" aria-hidden="true" /> 一键关联已匹配（{{ matchedPairs.length }} 段）
       </button>
@@ -365,9 +490,99 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
+    <div v-if="isBatchEditing && batchSummary" class="period-card batch-editor">
+      <div class="period-head">
+        <div class="period-meta">
+          <strong>合并处理 {{ checkedItems.length }} 段 · {{ batchSummary.label }}</strong>
+          <small>{{ batchSummary.detailText }} · 保存后仅生成 1 条正式记录，其余自动标记为已合并</small>
+        </div>
+        <button type="button" class="button button-ghost" :disabled="busy" @click="closeBatchEdit">收起</button>
+      </div>
+      <div class="reason-tabs" role="radiogroup" aria-label="合并核对原因">
+        <button type="button" class="chip" :class="{ selected: mode === 'sleep' }" :aria-pressed="mode === 'sleep'" @click="mode = 'sleep'">
+          醒来{{ canWake ? " · 推荐" : "" }}
+        </button>
+        <button type="button" class="chip" :class="{ selected: mode === 'feeding' }" :aria-pressed="mode === 'feeding'" @click="mode = 'feeding'">
+          喂奶
+        </button>
+        <button type="button" class="chip" :class="{ selected: mode === 'diaper' }" :aria-pressed="mode === 'diaper'" @click="mode = 'diaper'">
+          换尿布
+        </button>
+        <button type="button" class="chip" :class="{ selected: mode === 'note' }" :aria-pressed="mode === 'note'" @click="mode = 'note'">
+          哭闹备注
+        </button>
+      </div>
+      <div class="fields">
+        <label>宝宝
+          <select v-model="target" :disabled="busy">
+            <option value="" disabled>选择宝宝</option>
+            <option v-for="baby in profiles" :key="baby.id" :value="baby.id">{{ baby.name || '未命名宝宝' }}</option>
+          </select>
+        </label>
+        <label>发生时间<input v-model="time" type="datetime-local" :disabled="busy" /></label>
+      </div>
+      <p v-if="mode === 'sleep' && canWake">确认后将结束{{ babyName }}当时进行中的睡眠。</p>
+      <p v-else-if="mode === 'sleep'" class="hint-warn">{{ babyName }}此时无进行中的睡眠，可改选「喂奶」「换尿布」「哭闹备注」或直接关联下方手记。</p>
+      <div v-else-if="mode === 'feeding'" class="fields">
+        <label>喂养方式
+          <select v-model="feedingMethod" :disabled="busy">
+            <option value="bottle-formula">配方奶</option>
+            <option value="bottle-breastmilk">瓶喂母乳</option>
+            <option value="breast">亲喂</option>
+            <option value="solid">辅食</option>
+          </select>
+        </label>
+        <label v-if="feedingMethod === 'breast'">时长（分钟，可选）
+          <input v-model="feedingMinutes" type="number" min="1" max="240" step="1" placeholder="例如：15" :disabled="busy" />
+        </label>
+        <label v-else>奶量（ml，可选）
+          <input v-model="amountMl" type="number" min="1" max="1000" step="5" placeholder="例如：120" :disabled="busy" />
+        </label>
+      </div>
+      <div v-else-if="mode === 'diaper'" class="reason-tabs" role="radiogroup" aria-label="尿布情况">
+        <button type="button" class="chip" :class="{ selected: diaperKind === 'dirty' }" @click="diaperKind = 'dirty'">大便</button>
+        <button type="button" class="chip" :class="{ selected: diaperKind === 'wet' }" @click="diaperKind = 'wet'">小便</button>
+        <button type="button" class="chip" :class="{ selected: diaperKind === 'mixed' }" @click="diaperKind = 'mixed'">大小便都有</button>
+      </div>
+      <div v-else class="note-editor">
+        <div class="reason-tabs">
+          <button v-for="preset in NOTE_PRESETS" :key="preset" type="button" class="chip" :class="{ selected: noteText === preset || noteText.startsWith(`${preset}（`) }" @click="selectNotePreset(preset)">
+            {{ preset }}
+          </button>
+        </div>
+        <label>备注内容
+          <input v-model="noteText" type="text" maxlength="200" placeholder="例如：闹觉安抚、肠胀气" :disabled="busy" />
+        </label>
+      </div>
+      <div v-if="nearby.length" class="related">
+        <small>前后 30 分钟内的手记 · 可一次全部关联到同一条</small>
+        <div v-for="entry in nearby" :key="entry.id" class="row">
+          <span>{{ entry.capturedAt.slice(11, 16) }} {{ describeCare(entry.care!) }}</span>
+          <button type="button" class="button button-ghost" :disabled="busy || !entry.updatedAt" @click="decideBatch('merge', entry)">
+            全部关联这条
+          </button>
+        </div>
+      </div>
+      <div class="row">
+        <button type="button" class="button button-primary" :disabled="!canSubmit" @click="decideBatch('accept')">
+          {{ primaryLabel }}
+        </button>
+        <button type="button" class="button button-secondary" :disabled="busy" @click="closeBatchEdit">取消</button>
+      </div>
+    </div>
+
     <div v-if="readyPending.length || (current && collecting.some(item => item.id === current?.id))" class="period-list">
       <article v-for="item in (current && collecting.some(c => c.id === current?.id) ? [current, ...readyPending] : readyPending)" :key="item.id" class="period-card" :class="{ active: current?.id === item.id }">
         <div class="period-head">
+          <input
+            v-if="pending.length > 1"
+            class="pick-box"
+            type="checkbox"
+            :checked="checkedIds.includes(item.id)"
+            :aria-label="`选择 ${stamp(item)}`"
+            :disabled="busy"
+            @change="toggleChecked(item.id)"
+          />
           <div class="period-meta">
             <strong>{{ stamp(item) }} · {{ sound(item) }}</strong>
             <small>
@@ -379,9 +594,9 @@ onBeforeUnmount(() => {
             type="button"
             class="button button-ghost"
             :disabled="busy"
-            @click="selectedId = item.id"
+            @click="closeBatchEdit(); selectedId = item.id"
           >
-            {{ current?.id === item.id ? "当前处理" : "展开处理" }}
+            {{ !isBatchEditing && current?.id === item.id ? "当前处理" : "展开处理" }}
           </button>
         </div>
 
@@ -400,7 +615,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <template v-if="current?.id === item.id && evidence">
+        <template v-if="!isBatchEditing && current?.id === item.id && evidence">
           <p v-if="currentSuggestion" class="suggestion-hint">建议：{{ currentSuggestion.reason }}</p>
           <details>
             <summary>查看 {{ current.evidence.length }} 次原始信号</summary>
@@ -528,6 +743,10 @@ header button { margin-left: auto; }
 .chip.selected { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
 .collecting-bar { padding: 8px 12px; border-radius: 12px; background: var(--tint); color: var(--muted); }
 .collecting-bar summary { color: var(--muted); padding: 4px 0; min-height: 32px; font-size: 13px; }
+.batch-selected { padding: 8px 12px; border-radius: 12px; background: var(--tint); font-size: 13px; }
+.batch-selected span { flex: 1 1 140px; font-weight: 600; color: var(--ink); }
+.batch-editor { border: 2px solid var(--accent); }
+.pick-box { width: 20px; height: 20px; min-height: 20px; flex: 0 0 20px; accent-color: var(--accent); cursor: pointer; }
 .suggestion-hint { font-size: 13px; opacity: 0.92; padding: 6px 10px; border-radius: 10px; background: color-mix(in srgb, var(--surface) 60%, transparent); }
 .hint-warn { font-size: 13px; opacity: 0.9; }
 summary { cursor: pointer; min-height: 44px; padding: 11px 0; }

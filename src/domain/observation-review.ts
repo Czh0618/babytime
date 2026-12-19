@@ -1,7 +1,10 @@
 import type { CareObservation } from "./care-types.ts";
 import type { GrowthEntry } from "../types.ts";
 import { milkFeeds, nextFeedingReference } from "./feeding.ts";
-import type { ObservationCandidate, ObservationDecision, ObservationEvidence, ResolveObservationInput } from "./observations.ts";
+import type {
+  ObservationCandidate, ObservationDecision, ObservationEvidence,
+  ResolveObservationBatchInput, ResolveObservationInput,
+} from "./observations.ts";
 import { ongoingSleep } from "./sleep.ts";
 import { CRY_SETTLE_GRACE_MS } from "./sound-events.ts";
 
@@ -190,6 +193,51 @@ export function suggestObservationReason(
     notePreset: "哭闹安抚",
     noteText: presetNote("哭闹安抚"),
     reason: "环境声响，可按需记录备注或直接忽略",
+  };
+}
+
+export function formatObservationNote(preset: string, summary?: Pick<ObservationSummary, "spanText" | "signalCount" | "durationMinutes"> | null): string {
+  if (!summary || summary.signalCount <= 1) return preset;
+  const duration = summary.durationMinutes > 0 ? `，约 ${summary.durationMinutes} 分钟` : "";
+  return `${preset}（${summary.spanText}，${summary.signalCount} 次${duration}）`;
+}
+
+export function summarizeObservationBatch(items: readonly ObservationCandidate[]): ObservationSummary | null {
+  const evidence = items.flatMap(item => item.evidence);
+  if (!evidence.length) return null;
+  const first = items[0]!;
+  return summarizeObservation({ ...first, evidence });
+}
+
+export function batchReviewRequest(
+  items: readonly ObservationCandidate[],
+  decision: Exclude<ObservationDecision, "undo">,
+  babyId: string,
+  time: string,
+  operationId: string,
+  entry?: GrowthEntry,
+  care?: CareObservation,
+): ResolveObservationBatchInput {
+  if (!items.length) throw new Error("请至少选择一段待核对观察。");
+  const refs = items.map(item => ({ id: item.id, version: item.version }));
+  const base = { operationId, items: refs, decision };
+  if (decision === "ignore") return base;
+  if (!babyId) throw new Error("请先选择宝宝。");
+  if (decision === "merge") {
+    if (!entry?.updatedAt || entry.babyId !== babyId || items.some(item => item.babyId && item.babyId !== babyId)) {
+      throw new Error("请选择同一宝宝已同步的手记。");
+    }
+    return { ...base, babyId, recordId: entry.id, recordUpdatedAt: entry.updatedAt };
+  }
+  const combined = summarizeObservationBatch(items);
+  if (!combined || !time) throw new Error("请补全发生时间。");
+  const adjusted = time !== combined.startAt || items.some(item => item.babyId && item.babyId !== babyId);
+  return {
+    ...base,
+    decision: adjusted ? "adjust" : "accept",
+    babyId,
+    capturedAt: time,
+    care: care ?? { kind: "note", sourceText: formatObservationNote("闹觉", combined) },
   };
 }
 

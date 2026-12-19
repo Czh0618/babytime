@@ -100,10 +100,25 @@ export function openObservationStore(db: DatabaseSync) {
       const rows = db.prepare("select operation_id,response from observation_operations").all() as Row[];
       for (const row of rows) {
         const response = JSON.parse(row.response);
-        if (!Array.isArray(response.candidate?.evidence)) continue;
-        const kept = response.candidate.evidence.filter((event: Row) => event.receivedAt >= cutoff);
-        if (kept.length !== response.candidate.evidence.length) {
-          response.candidate.evidence = kept;
+        let dirty = false;
+        if (Array.isArray(response.candidate?.evidence)) {
+          const kept = response.candidate.evidence.filter((event: Row) => event.receivedAt >= cutoff);
+          if (kept.length !== response.candidate.evidence.length) {
+            response.candidate.evidence = kept;
+            dirty = true;
+          }
+        }
+        if (Array.isArray(response.candidates)) {
+          for (const item of response.candidates) {
+            if (!Array.isArray(item?.evidence)) continue;
+            const kept = item.evidence.filter((event: Row) => event.receivedAt >= cutoff);
+            if (kept.length !== item.evidence.length) {
+              item.evidence = kept;
+              dirty = true;
+            }
+          }
+        }
+        if (dirty) {
           db.prepare("update observation_operations set response=? where operation_id=?").run(JSON.stringify(response), row.operation_id);
         }
       }

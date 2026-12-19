@@ -5,7 +5,7 @@ import type { BotPushFn } from "../bot/actions.ts";
 import type { BotDataSnapshot } from "../bot/types.ts";
 import { CRY_RESOLVED_COOLDOWN_MS, SOUND_GROUP_GAP_MS } from "../../src/domain/sound-events.ts";
 import { authenticateDevice, createDevice, decryptToken, deleteDevice, encryptToken, getDevice, getDeviceRow, ObservationError, profileExists, rotateDeviceCredential, tokenHash, updateDevice } from "./devices.ts";
-import { digest, listCandidates, resolveCandidate, regroupPendingSounds } from "./candidates.ts";
+import { digest, listCandidates, resolveCandidate, resolveCandidateBatch, regroupPendingSounds } from "./candidates.ts";
 import { openObservationStore, validCalendarTime, type Row } from "./store.ts";
 
 export interface ObservationRouterDeps {
@@ -172,6 +172,7 @@ export function createObservationRouter(deps: ObservationRouterDeps) {
       const credentialMatch = /^\/sync\/observations\/devices\/([\w-]+)\/credential$/.exec(path);
       const rotateMatch = /^\/sync\/observations\/devices\/([\w-]+)\/credential\/rotate$/.exec(path);
       const deviceMatch = /^\/sync\/observations\/devices\/([\w-]+)$/.exec(path);
+      const resolveBatch = path === "/sync/observations/candidates/resolve-batch" && req.method === "POST";
       const resolveMatch = /^\/sync\/observations\/candidates\/([\w-]+)\/resolve$/.exec(path);
       if (credentialMatch && req.method === "GET") {
         const device = getDeviceRow(store, credentialMatch[1]!);
@@ -196,10 +197,10 @@ export function createObservationRouter(deps: ObservationRouterDeps) {
       }
       if (deviceMatch && req.method === "DELETE") return send(res, 200, deleteDevice(store, deviceMatch[1]!));
       if (req.method === "POST" && path === "/sync/observations/cleanup") return send(res, 200, { cleared: store.purge(now) });
-      if ((path === "/sync/observations/devices" && req.method === "POST") || (deviceMatch && req.method === "PATCH") || (iphoneMatch && req.method === "POST") || (resolveMatch && req.method === "POST")) {
+      if ((path === "/sync/observations/devices" && req.method === "POST") || (deviceMatch && req.method === "PATCH") || (iphoneMatch && req.method === "POST") || resolveBatch || (resolveMatch && req.method === "POST")) {
         const parsed = await deps.readJsonBody(req); if (parsed.status) return send(res, parsed.status, { error: parsed.error });
         const body = parsed.body ?? {};
-        if (Buffer.byteLength(JSON.stringify(body)) > 8192) return fail(413, "请求过大。");
+        if (Buffer.byteLength(JSON.stringify(body)) > (resolveBatch ? 16384 : 8192)) return fail(413, "请求过大。");
         if (iphoneMatch) {
           const device = getDeviceRow(store, iphoneMatch[1]!);
           if (!device) return fail(404, "设备不存在。");
@@ -216,6 +217,7 @@ export function createObservationRouter(deps: ObservationRouterDeps) {
           return send(res, 200, { token, expiresAt: new Date(expiresAt).toISOString() });
         }
         if (deviceMatch) return send(res, 200, updateDevice(store, loadData(), deviceMatch[1]!, body, now, secret));
+        if (resolveBatch) return send(res, 200, resolveCandidateBatch(store, loadData, deps.pushRecords, body, now));
         if (resolveMatch) return send(res, 200, resolveCandidate(store, loadData, deps.pushRecords, resolveMatch[1]!, body, now));
         return send(res, 201, createDevice(store, loadData(), body, now, secret));
       }

@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  isObservationSettling, nearbyEntries, nearbyEntriesInRange, observationTime,
-  reviewRequest, suggestObservationReason, summarizeObservation,
+  batchReviewRequest, formatObservationNote, isObservationSettling, nearbyEntries,
+  nearbyEntriesInRange, observationTime, reviewRequest, suggestObservationReason,
+  summarizeObservation, summarizeObservationBatch,
 } from "../src/domain/observation-review.ts";
 import type { ObservationCandidate } from "../src/domain/observations.ts";
 import type { GrowthEntry } from "../src/types.ts";
@@ -95,4 +96,35 @@ test("观察汇总跨度、冷静期、区间匹配与原因推荐", () => {
   assert.equal(refSuggestion.mode, "feeding");
   assert.match(refSuggestion.reason, /已过近期参考喂奶窗口/);
   assert.match(refSuggestion.reason, /193 分钟/);
+});
+
+test("多段观察合并请求汇总区间与数量，并在改宝宝或改时间时显式标记 adjust", () => {
+  const first: ObservationCandidate = {
+    id: "c1", version: 2, babyId: "a", room: null, status: "pending", recordId: null,
+    evidence: [{ id: "e1", deviceId: "mom", eventId: "s1", bindingVersion: 1, kind: "sound",
+      timeZone: "Asia/Shanghai", occurredAt: "2026-12-12T18:10:00Z", receivedAt: "2026-12-12T18:10:05Z", data: { sound: "cry" } }],
+  };
+  const second: ObservationCandidate = {
+    id: "c2", version: 1, babyId: "a", room: null, status: "pending", recordId: null,
+    evidence: [{ id: "e2", deviceId: "dad", eventId: "s2", bindingVersion: 1, kind: "sound",
+      timeZone: "Asia/Shanghai", occurredAt: "2026-12-12T18:22:00Z", receivedAt: "2026-12-12T18:22:05Z", data: { sound: "cry" } }],
+  };
+  const combined = summarizeObservationBatch([first, second])!;
+  assert.equal(combined.spanText, "02:10–02:22");
+  assert.equal(combined.signalCount, 2);
+  assert.equal(combined.durationMinutes, 12);
+  assert.equal(formatObservationNote("闹觉", combined), "闹觉（02:10–02:22，2 次，约 12 分钟）");
+
+  const req = batchReviewRequest([first, second], "accept", "a", combined.startAt, "batch-1");
+  assert.equal(req.decision, "accept");
+  assert.deepEqual(req.items, [{ id: "c1", version: 2 }, { id: "c2", version: 1 }]);
+  assert.equal(req.care?.kind, "note");
+  assert.match(req.care?.sourceText ?? "", /02:10–02:22/);
+
+  const adjusted = batchReviewRequest([first, second], "accept", "b", combined.startAt, "batch-2");
+  assert.equal(adjusted.decision, "adjust");
+
+  const ignored = batchReviewRequest([first, second], "ignore", "", "", "batch-3");
+  assert.deepEqual(ignored, { operationId: "batch-3", items: [{ id: "c1", version: 2 }, { id: "c2", version: 1 }], decision: "ignore" });
+  assert.throws(() => batchReviewRequest([], "ignore", "", "", "batch-empty"), /至少选择/);
 });

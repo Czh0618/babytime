@@ -63,3 +63,13 @@ export interface ResolveObservationInput {
   recordId?: string;
   recordUpdatedAt?: string;
 }
+export interface ResolveObservationBatchInput {
+  operationId: string;
+  items: Array<{ id: string; version: number }>;
+  decision: Exclude<ObservationDecision, "undo">;
+  babyId?: string;
+  capturedAt?: string;
+  care?: CareObservation;
+  recordId?: string;
+  recordUpdatedAt?: string;
+}

@@ -65,6 +65,77 @@ function localTimeMs(value: string, zone: string): number | undefined {
   const matches = [...offsets].map((offset) => local - offset).filter((at) => eventLocalTime(new Date(at).toISOString(), zone) === value);
   return matches.length === 1 ? matches[0] : undefined;
 }
+function buildCareResolution(
+  store: ObservationStore,
+  data: BotDataSnapshot,
+  babyId: string,
+  evidence: ObservationCandidate["evidence"][number],
+  capturedAt: string,
+  capturedMs: number,
+  care: unknown,
+  now: number,
+): { before: GrowthEntry | null; after: GrowthEntry } {
+  if (!validateResolvedCare(care)) return fail(400, "声音候选仅支持确认醒来、喂奶、换尿布、哭闹备注或关联手记。");
+  if (care.kind === "sleep") {
+    const duplicate = data.entries.find((entry) => entry.babyId === babyId && entry.care?.kind === "sleep" && Math.abs(Date.parse(`${entry.capturedAt}:00Z`) - Date.parse(`${capturedAt}:00Z`)) <= 5 * 60_000 && entry.care?.sleepState === care.sleepState);
+    if (duplicate) return fail(409, "附近已有同类记录，请选择合并。");
+
+    const entries = data.entries.filter((entry) => entry.babyId === babyId);
+    const civilEntries = entries.map((entry) => ({ ...entry, capturedAt: `${entry.capturedAt}:00Z` }));
+    const current = ongoingSleep(civilEntries, new Date(`${capturedAt}:00Z`));
+    const currentSleep = entries.find((entry) => entry.id === current?.id);
+    if (!currentSleep) return fail(409, "没有可结束的进行中睡眠，请改选喂奶、换尿布、哭闹备注、关联手记或忽略。");
+    if (entries.some(entry => entry.care?.kind === "sleep" && entry.capturedAt > currentSleep.capturedAt)) {
+      return fail(409, "这段睡眠之后已有记录，请先核对家人的手记。");
+    }
+    const startMs = localTimeMs(currentSleep.capturedAt, evidence.timeZone);
+    if (startMs === undefined) return fail(409, "入睡时间在设备时区无效或有歧义，请关联手记。");
+    const device = getDevice(store, evidence.deviceId, now);
+    if (!device || device.bindingVersion !== evidence.bindingVersion) {
+      return fail(409, "设备已换绑，旧信号请手动核对后关联手记。");
+    }
+    if (device.gaps.some(gap => Date.parse(gap.from) < capturedMs && Date.parse(gap.to) > startMs)) {
+      return fail(409, "这段时间有心跳缺口，请根据实际情况手动补记或关联手记。");
+    }
+    const minutes = (capturedMs - startMs) / 60000;
+    if (minutes <= 0 || minutes > 1440) return fail(400, "睡眠时间无效。");
+    return {
+      before: currentSleep,
+      after: { ...currentSleep, care: { ...currentSleep.care!, sleepState: "duration", durationMinutes: minutes }, updatedAt: new Date(now).toISOString(), deviceId: "observation" },
+    };
+  }
+  const duplicate = data.entries.find((entry) =>
+    entry.babyId === babyId &&
+    entry.care?.kind === care.kind &&
+    Math.abs(Date.parse(`${entry.capturedAt}:00Z`) - Date.parse(`${capturedAt}:00Z`)) <= 5 * 60_000 &&
+    (care.kind !== "note" || entry.care?.sourceText === care.sourceText.trim()),
+  );
+  if (duplicate) return fail(409, "附近已有同类记录，请选择关联手记。");
+  const title = care.kind === "feeding" ? "喂奶" : care.kind === "diaper" ? "换尿布" : "哭闹记录";
+  const tag = care.kind === "feeding" ? "喂奶" : care.kind === "diaper" ? "换尿布" : "日常备注";
+  const trimmedSource = typeof care.sourceText === "string" && care.sourceText.trim()
+    ? care.sourceText.trim()
+    : `家长核对设备观察后记录${title}`;
+  const createdCare: CareObservation = { ...care, sourceText: trimmedSource };
+  return {
+    before: null,
+    after: {
+      id: randomUUID(),
+      babyId,
+      title,
+      note: care.kind === "note" ? trimmedSource : "",
+      capturedAt,
+      tag,
+      milestone: false,
+      favorite: false,
+      mediaIds: [],
+      care: createdCare,
+      updatedAt: new Date(now).toISOString(),
+      deviceId: "observation",
+    },
+  };
+}
+
 export function resolveCandidate(store: ObservationStore, loadData: () => BotDataSnapshot, pushRecords: BotPushFn, id: string, body: Row, now: number) {
   if (!Number.isInteger(body.version) || typeof body.operationId !== "string" || !/^[\w-]{1,128}$/.test(body.operationId) || !["accept", "adjust", "merge", "ignore", "undo"].includes(body.decision) || Object.keys(body).some((key) => !["version", "operationId", "decision", "babyId", "capturedAt", "care", "recordId", "recordUpdatedAt"].includes(key))) return fail(400, "处理请求无效。");
   const requestHash = digest({ id, body });
@@ -117,63 +188,9 @@ export function resolveCandidate(store: ObservationStore, loadData: () => BotDat
           recordId = target.id;
           before = null; after = null;
         } else {
-          if (!validateResolvedCare(body.care)) return fail(400, "声音候选仅支持确认醒来、喂奶、换尿布、哭闹备注或关联手记。");
-          if (body.care.kind === "sleep") {
-            const duplicate = data.entries.find((entry) => entry.babyId === babyId && entry.care?.kind === "sleep" && Math.abs(Date.parse(`${entry.capturedAt}:00Z`) - Date.parse(`${capturedAt}:00Z`)) <= 5 * 60_000 && entry.care?.sleepState === body.care.sleepState);
-            if (duplicate) return fail(409, "附近已有同类记录，请选择合并。");
-
-            const entries = data.entries.filter((entry) => entry.babyId === babyId);
-            const civilEntries = entries.map((entry) => ({ ...entry, capturedAt: `${entry.capturedAt}:00Z` }));
-            const current = ongoingSleep(civilEntries, new Date(`${capturedAt}:00Z`));
-            const currentSleep = entries.find((entry) => entry.id === current?.id);
-            if (currentSleep) {
-              if (entries.some(entry => entry.care?.kind === "sleep" && entry.capturedAt > currentSleep.capturedAt)) {
-                return fail(409, "这段睡眠之后已有记录，请先核对家人的手记。");
-              }
-              const startMs = localTimeMs(currentSleep.capturedAt, evidence.timeZone);
-              if (startMs === undefined) return fail(409, "入睡时间在设备时区无效或有歧义，请关联手记。");
-              const device = getDevice(store, evidence.deviceId, now);
-              if (!device || device.bindingVersion !== evidence.bindingVersion) {
-                return fail(409, "设备已换绑，旧信号请手动核对后关联手记。");
-              }
-              if (device.gaps.some(gap => Date.parse(gap.from) < capturedMs && Date.parse(gap.to) > startMs)) {
-                return fail(409, "这段时间有心跳缺口，请根据实际情况手动补记或关联手记。");
-              }
-              const minutes = (capturedMs - startMs) / 60000;
-              if (minutes <= 0 || minutes > 1440) return fail(400, "睡眠时间无效。");
-              before = currentSleep;
-              after = { ...currentSleep, care: { ...currentSleep.care!, sleepState: "duration", durationMinutes: minutes }, updatedAt: new Date(now).toISOString(), deviceId: "observation" };
-            } else return fail(409, "没有可结束的进行中睡眠，请改选喂奶、换尿布、哭闹备注、关联手记或忽略。");
-          } else {
-            const duplicate = data.entries.find((entry) =>
-              entry.babyId === babyId &&
-              entry.care?.kind === body.care.kind &&
-              Math.abs(Date.parse(`${entry.capturedAt}:00Z`) - Date.parse(`${capturedAt}:00Z`)) <= 5 * 60_000 &&
-              (body.care.kind !== "note" || entry.care?.sourceText === body.care.sourceText.trim()),
-            );
-            if (duplicate) return fail(409, "附近已有同类记录，请选择关联手记。");
-            const title = body.care.kind === "feeding" ? "喂奶" : body.care.kind === "diaper" ? "换尿布" : "哭闹记录";
-            const tag = body.care.kind === "feeding" ? "喂奶" : body.care.kind === "diaper" ? "换尿布" : "日常备注";
-            const trimmedSource = typeof body.care.sourceText === "string" && body.care.sourceText.trim()
-              ? body.care.sourceText.trim()
-              : `家长核对设备观察后记录${title}`;
-            const createdCare: CareObservation = { ...body.care, sourceText: trimmedSource };
-            before = null;
-            after = {
-              id: randomUUID(),
-              babyId,
-              title,
-              note: body.care.kind === "note" ? trimmedSource : "",
-              capturedAt,
-              tag,
-              milestone: false,
-              favorite: false,
-              mediaIds: [],
-              care: createdCare,
-              updatedAt: new Date(now).toISOString(),
-              deviceId: "observation",
-            };
-          }
+          const resolved = buildCareResolution(store, data, babyId, evidence, capturedAt, capturedMs, body.care, now);
+          before = resolved.before;
+          after = resolved.after;
           recordId = after.id;
           write([{ kind: "entry", id: after.id, payload: after as unknown as Row }]);
         }
@@ -182,6 +199,113 @@ export function resolveCandidate(store: ObservationStore, loadData: () => BotDat
     }
     store.db.prepare("update observation_candidates set status=?, version=version+1, record_id=?, before_json=?, after_json=? where id=?").run(status, recordId, before ? JSON.stringify(before) : null, after ? JSON.stringify(after) : null, id);
     const result = { candidate: candidate(store, id), syncNow };
+    store.db.prepare("insert into observation_operations (operation_id,request_hash,response) values (?,?,?)").run(body.operationId, requestHash, JSON.stringify(result));
+    return result;
+  });
+}
+
+export function resolveCandidateBatch(
+  store: ObservationStore,
+  loadData: () => BotDataSnapshot,
+  pushRecords: BotPushFn,
+  body: Row,
+  now: number,
+) {
+  const allowedKeys = ["operationId", "items", "decision", "babyId", "capturedAt", "care", "recordId", "recordUpdatedAt"];
+  if (
+    typeof body.operationId !== "string" ||
+    !/^[\w-]{1,128}$/.test(body.operationId) ||
+    !["accept", "adjust", "merge", "ignore"].includes(body.decision) ||
+    !Array.isArray(body.items) ||
+    body.items.length < 1 ||
+    body.items.length > 50 ||
+    Object.keys(body).some((key) => !allowedKeys.includes(key))
+  ) {
+    return fail(400, "批量处理请求无效。");
+  }
+  const seenIds = new Set<string>();
+  const refs: Array<{ id: string; version: number }> = [];
+  for (const item of body.items) {
+    if (!object(item) || typeof item.id !== "string" || !item.id || !Number.isInteger(item.version) || seenIds.has(item.id) || Object.keys(item).some((key) => !["id", "version"].includes(key))) {
+      return fail(400, "批量处理候选列表无效。");
+    }
+    seenIds.add(item.id);
+    refs.push({ id: item.id, version: item.version });
+  }
+  const requestHash = digest({ batch: true, body: { ...body, items: [...refs].sort((a, b) => a.id.localeCompare(b.id)) } });
+  return store.transaction(() => {
+    const previous = store.db.prepare("select * from observation_operations where operation_id=?").get(body.operationId) as Row | undefined;
+    if (previous) {
+      if (previous.request_hash !== requestHash) return fail(409, "操作标识已用于其他请求。");
+      return JSON.parse(previous.response);
+    }
+    const rows = refs.map((ref) => {
+      const row = store.db.prepare("select * from observation_candidates where id=?").get(ref.id) as Row | undefined;
+      if (!row) return fail(404, "部分候选不存在。");
+      if (row.version !== ref.version) return fail(409, "部分候选已被处理，请刷新。");
+      if (row.status !== "pending") return fail(409, "部分候选已被处理。");
+      return row;
+    });
+    const data = loadData();
+    let syncNow: number | null = null;
+    let recordId: string | null = null;
+    const write = (records: Parameters<BotPushFn>[0]) => {
+      const result = pushRecords(records);
+      if (result.rejected.length) return fail(409, "记录已删除，请刷新。");
+      syncNow = result.now;
+    };
+    if (body.decision === "ignore") {
+      for (const row of rows) {
+        store.db.prepare("update observation_candidates set status='ignored', version=version+1, record_id=null, before_json=null, after_json=null where id=?").run(row.id);
+      }
+    } else {
+      const inferredBaby = rows.find((row) => row.baby_id)?.baby_id ?? null;
+      const babyId = body.babyId ?? inferredBaby;
+      if (typeof babyId !== "string" || !profileExists(data, babyId)) return fail(400, "请先选择有效的宝宝。");
+      if (rows.some((row) => row.baby_id && row.baby_id !== babyId) && body.decision !== "adjust") {
+        return fail(409, "请通过调整明确更换宝宝。");
+      }
+      const loaded = rows.map((row) => candidate(store, row.id)!);
+      if (loaded.some((item) => !item.evidence.length)) return fail(409, "部分证据已过期。");
+      const ordered = [...loaded].sort((a, b) => Date.parse(a.evidence[0]!.occurredAt) - Date.parse(b.evidence[0]!.occurredAt) || a.id.localeCompare(b.id));
+      const primary = ordered[0]!;
+      const evidence = primary.evidence[0]!;
+      const capturedAt = body.capturedAt ?? eventLocalTime(evidence.occurredAt, evidence.timeZone);
+      if (typeof capturedAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(capturedAt) || !validCalendarTime(capturedAt)) {
+        return fail(400, "请填写有效的本地时间。");
+      }
+      const capturedMs = body.capturedAt === undefined ? Date.parse(evidence.occurredAt) : localTimeMs(capturedAt, evidence.timeZone);
+      if (capturedMs === undefined || capturedMs > now) {
+        return fail(400, "本地时间无效、有歧义或晚于当前时间。");
+      }
+      if (body.decision === "merge") {
+        const target = data.entries.find((entry) => entry.id === body.recordId && entry.babyId === babyId);
+        if (!target) return fail(409, "关联记录不存在或宝宝不一致。");
+        if (typeof body.recordUpdatedAt !== "string" || !body.recordUpdatedAt || body.recordUpdatedAt !== target.updatedAt) {
+          return fail(409, "关联记录已变化，请刷新。");
+        }
+        recordId = target.id;
+        for (const item of ordered) {
+          store.db.prepare("update observation_candidates set baby_id=?, status='merged', version=version+1, record_id=?, before_json=null, after_json=null where id=?").run(babyId, recordId, item.id);
+        }
+      } else {
+        const resolved = buildCareResolution(store, data, babyId, evidence, capturedAt, capturedMs, body.care, now);
+        recordId = resolved.after.id;
+        write([{ kind: "entry", id: resolved.after.id, payload: resolved.after as unknown as Row }]);
+        store.db.prepare("update observation_candidates set baby_id=?, status='accepted', version=version+1, record_id=?, before_json=?, after_json=? where id=?").run(
+          babyId,
+          recordId,
+          resolved.before ? JSON.stringify(resolved.before) : null,
+          JSON.stringify(resolved.after),
+          primary.id,
+        );
+        for (const item of ordered.slice(1)) {
+          store.db.prepare("update observation_candidates set baby_id=?, status='merged', version=version+1, record_id=?, before_json=null, after_json=null where id=?").run(babyId, recordId, item.id);
+        }
+      }
+    }
+    const candidates = refs.map((ref) => candidate(store, ref.id)!);
+    const result = { candidates, recordId, syncNow };
     store.db.prepare("insert into observation_operations (operation_id,request_hash,response) values (?,?,?)").run(body.operationId, requestHash, JSON.stringify(result));
     return result;
   });
