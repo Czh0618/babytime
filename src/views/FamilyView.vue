@@ -429,7 +429,7 @@ function clearData() {
           <div>
             <strong>外观</strong>
             <p class="muted">
-              浅色 / 深色，或跟随系统。夜间会自动降低今天页的亮度。
+              浅色 / 深色，或跟随系统。
             </p>
           </div>
           <select

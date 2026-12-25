@@ -193,17 +193,12 @@ const latest = computed(() =>
   font-size: var(--font-xs);
   line-height: 1.6;
 }
-/* 夜间：放大常用照护按钮，背景换成低亮度暖色；文字仍保持高对比不牺牲可读性。 */
 .night-mode .care-summary-item {
   min-height: 140px;
   padding: 18px 14px;
-  background: var(--tint);
 }
 .night-mode .care-summary-item strong {
   font-size: 22px;
-}
-.night-mode .care-summary-heading h2 {
-  color: var(--muted);
 }
 .care-summary-heading {
   display: flex;
@@ -283,5 +278,4 @@ const latest = computed(() =>
 .care-summary-item[data-care="medicine"] { background: var(--care-medicine-bg); color: var(--care-medicine-ink); }
 .care-summary-item :is(strong, .care-summary-label, .care-summary-value) { color: inherit; }
 .care-summary-item strong { font-family: var(--font-numbers); font-weight: 750; }
-.night-mode .care-summary-item { background: var(--tint); color: var(--ink); box-shadow: none; border: 1px solid var(--line); }
 </style>

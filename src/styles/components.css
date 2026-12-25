@@ -233,18 +233,6 @@
 }
 .home-mode button { min-width: 60px; min-height: 44px; padding: 0 14px; border: 0; border-radius: 21px; background: transparent; color: var(--muted); font-size: 14px; cursor: pointer; }
 .home-mode button[aria-pressed="true"] { background: var(--tint); color: var(--ink); font-weight: 600; }
-/* 夜间保持低亮暖色平面，不带贴纸投影与庆祝动效。 */
-.today-features[data-night="true"] {
-  --bg: #1c1916; --surface: #26221e; --ink: #f2ece3; --muted: #b8ac9c;
-  --line: #3d372f; --tint: #322c25; --accent: #d8b38c; --on-accent: #241d16;
-  --sage: #27352a; --sage-ink: #bcd7c0;
-  background: var(--bg); color: var(--ink); padding: 14px; border-radius: 18px;
-}
-.app-shell .today-features[data-night="true"] :is(.surface, .health-fold, .trend-card, .voice-entry-card, .first-run-guide, .monthly-draft, .activity-card, .anniversary-card, .handoff-card, .button-primary) {
-  border: 1px solid var(--line); box-shadow: none; transform: none; animation: none;
-}
-.app-shell .today-features[data-night="true"] * { animation: none !important; }
-.app-shell .today-features[data-night="true"] .agent-card { background: var(--tint); color: var(--ink); }
 @media print {
   .visit-sheet, .school-check-sheet { --ink: #000; --muted: #000; --accent: #000; --bg: #fff; --surface: #fff; box-shadow: none !important; border: 0 !important; color: #000 !important; background: #fff !important; }
 }

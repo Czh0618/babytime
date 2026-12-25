@@ -349,8 +349,8 @@ const otherSide = computed<TimerSide>(() =>
   font-size: 12px;
 }
 .night-mode .quick-button {
-  min-height: 68px;
-  font-size: 17px;
+  min-height: 84px;
+  font-size: 18px;
 }
 .night-mode .timer-starts .button,
 .night-mode .timer-actions .button {
@@ -387,12 +387,8 @@ const otherSide = computed<TimerSide>(() =>
 .quick-button[data-quick="feeding"] { background: var(--care-feeding-bg); color: var(--care-feeding-ink); }
 .quick-button[data-quick="diaper"] { background: var(--care-diaper-bg); color: var(--care-diaper-ink); }
 .quick-button[data-quick="asleep"], .quick-button[data-quick="awake"] { background: var(--care-sleep-bg); color: var(--care-sleep-ink); }
-.night-mode.quick-log, .night-mode .quick-button { box-shadow: none; border: 1px solid var(--line); }
-.night-mode .quick-button { background: var(--tint); color: var(--ink); }
-.night-mode .quick-label > span, .night-mode .repeat-feeding [aria-hidden] { display: none; }
 @media (prefers-reduced-motion: no-preference) {
  .quick-button { transition: transform .12s ease-out, box-shadow .12s ease-out; }
  .quick-button:active { transform: translate(3px, 3px); box-shadow: none; }
- .night-mode .quick-button:active { transform: none; }
 }
 </style>

@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   isNightTime,
   nightWindow,
@@ -145,4 +146,20 @@ test("浅色与深色主题下主要文字对比度都 ≥ 4.5:1", () => {
     const ratio = contrast(foreground, background);
     assert.ok(ratio >= 4.5, `${label} ${foreground}/${background} = ${ratio.toFixed(2)}`);
   }
+});
+
+test("夜间仅保留经典模式快记置顶与放大，不再局部覆写今天页颜色", () => {
+  const read = (rel: string) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
+  const componentsCss = read("src/styles/components.css");
+  const quickLog = read("src/components/QuickLogCard.vue");
+  const todaySummary = read("src/components/TodayCareSummary.vue");
+  const timeView = read("src/views/TimeView.vue");
+  const familyView = read("src/views/FamilyView.vue");
+
+  assert.doesNotMatch(componentsCss, /data-night/);
+  assert.doesNotMatch(quickLog, /\.night-mode[^{]*\{[^}]*(background|color):/);
+  assert.doesNotMatch(todaySummary, /\.night-mode[^{]*\{[^}]*(background|color):/);
+  assert.match(timeView, /\.today-features\[data-night="true"\]\s*>\s*:deep\(\.quick-log\)\s*\{\s*order:\s*-1;/);
+  assert.match(quickLog, /\.night-mode\s+\.quick-button\s*\{[^}]*min-height:\s*84px/);
+  assert.ok(!familyView.includes("夜间会自动降低今天页的亮度"));
 });
